@@ -1,25 +1,71 @@
-## AWS Amplify React+Vite Starter Template
+# CMU Communication Intelligence
 
-This repository provides a starter template for creating applications using React+Vite and AWS Amplify, emphasizing easy setup for authentication, API, and database capabilities.
+A modern web application built with React + TypeScript frontend, utilizing AWS Amplify for authentication.
 
-## Overview
+## Architecture
 
-This template equips you with a foundational React application integrated with AWS Amplify, streamlined for scalability and performance. It is ideal for developers looking to jumpstart their project with pre-configured AWS services like Cognito, AppSync, and DynamoDB.
+- **Frontend**: React + TypeScript + Vite
+- **Backend**: SST + Golang Lambda (coming soon)
+- **Authentication**: AWS Amplify (Amazon Cognito)
+- **Deployment**: AWS Amplify Hosting
 
-## Features
+## Getting Started
 
-- **Authentication**: Setup with Amazon Cognito for secure user authentication.
-- **API**: Ready-to-use GraphQL endpoint with AWS AppSync.
-- **Database**: Real-time database powered by Amazon DynamoDB.
+### Prerequisites
 
-## Deploying to AWS
+- Node.js >= 20.20.0
+- pnpm >= 9.0.0
 
-For detailed instructions on deploying your application, refer to the [deployment section](https://docs.amplify.aws/react/start/quickstart/#deploy-a-fullstack-app-to-aws) of our documentation.
+### Installation
 
-## Security
+1. Clone the repository:
+```bash
+git clone https://github.com/sai-phyo-hein/cmu-comm-intelligence.git
+cd cmu-comm-intelligence
+```
 
-See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
+2. Install dependencies:
+```bash
+pnpm install
+```
+
+3. Set up environment variables:
+```bash
+cp .env.example .env.local
+```
+
+### Development
+
+Run the frontend:
+```bash
+pnpm dev
+```
+
+The frontend will be available at `http://localhost:5173`
+
+### Building for Production
+
+```bash
+pnpm build
+```
+
+## Project Structure
+
+```
+.
+├── src/                 # React frontend source
+│   ├── App.tsx          # Main app component
+│   └── main.tsx         # Entry point
+├── amplify/             # AWS Amplify configuration
+│   ├── auth/            # Authentication resources
+│   └── backend.ts       # Backend definition
+└── package.json         # Frontend dependencies
+```
+
+## Deployment
+
+The application is configured for deployment on AWS Amplify. The build configuration is defined in `amplify.yml`.
 
 ## License
 
-This library is licensed under the MIT-0 License. See the LICENSE file.
+This project is licensed under the MIT-0 License. See the LICENSE file for details.
