@@ -14,7 +14,7 @@ A modern web application built with React + TypeScript frontend, utilizing AWS A
 ### Prerequisites
 
 - Node.js >= 20.20.0
-- pnpm >= 9.0.0
+- npm >= 10.8.0
 
 ### Installation
 
@@ -26,19 +26,14 @@ cd cmu-comm-intelligence
 
 2. Install dependencies:
 ```bash
-pnpm install
-```
-
-3. Set up environment variables:
-```bash
-cp .env.example .env.local
+npm install
 ```
 
 ### Development
 
 Run the frontend:
 ```bash
-pnpm dev
+npm run dev
 ```
 
 The frontend will be available at `http://localhost:5173`
@@ -46,7 +41,7 @@ The frontend will be available at `http://localhost:5173`
 ### Building for Production
 
 ```bash
-pnpm build
+npm run build
 ```
 
 ## Project Structure
