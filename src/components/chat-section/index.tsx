@@ -66,7 +66,6 @@ export const ChatInterface = () => {
           request_id: assistantMessageId,
         },
         (chunk) => {
-          console.log("Received chunk from Lambda:", chunk); // verify chunks arrive
           
           setMessages((prev) =>
             prev.map((msg) => {

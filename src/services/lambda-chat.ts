@@ -14,7 +14,6 @@ export const callLambdaChatHandler = async (
   onChunk?: (data: any) => void
 ): Promise<void> => {
   const functionUrl = LAMBDA_URLS.kgReasoningHandler;
-  console.log("1. Calling Lambda URL:", functionUrl);
 
   let response: Response;
   try {
@@ -23,8 +22,6 @@ export const callLambdaChatHandler = async (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
     });
-    console.log("2. Got response:", response.status, response.ok);
-    console.log("3. Has body?", !!response.body);
   } catch (err) {
     console.error("FETCH FAILED (network/CORS):", err);
     throw err;
@@ -41,8 +38,6 @@ export const callLambdaChatHandler = async (
   let buffer = "";
   let chunkCount = 0;
 
-  console.log("5. Starting stream read loop...");
-
   while (true) {
     let done: boolean, value: Uint8Array | undefined;
     try {
@@ -52,11 +47,9 @@ export const callLambdaChatHandler = async (
       break;
     }
 
-    console.log(`7. Read chunk #${++chunkCount} — done=${done}, bytes=${value?.length ?? 0}`);
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
-    console.log("8. Buffer so far:", buffer);
 
     const lines = buffer.split("\n");
     buffer = lines.pop() || "";
@@ -65,7 +58,6 @@ export const callLambdaChatHandler = async (
       if (!line.trim()) continue;
       try {
         const json = JSON.parse(line.trim());
-        console.log("9. Parsed chunk:", json);
         if (onChunk) onChunk(json);
       } catch (e) {
         console.error("10. JSON parse error on line:", line, e);
@@ -73,5 +65,4 @@ export const callLambdaChatHandler = async (
     }
   }
 
-  console.log("11. Stream ended. Total chunks read:", chunkCount);
 };
