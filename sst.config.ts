@@ -1,0 +1,38 @@
+// sst.config.ts
+/// <reference path="./.sst/platform/config.d.ts" />
+
+export default $config({
+  app(input) {
+    return {
+      name: "cmu-community-intelligence",
+      removal: input?.stage === "production" ? "retain" : "remove",
+      home: "aws",
+    };
+  },
+  async run() {
+    // Check if the secret ARN exists
+
+    const chatFunction = new sst.aws.Function("ChatHandler", {
+      handler: "packages/kg-reasoning/index.handler",
+      streaming: true,
+      url: true,
+      environment: {
+        REASONING_PROVIDER: "openrouter",
+        ORCHESTRATOR_MODEL: "openai/gpt-4o-mini",
+        WORKER_MODEL: "openai/gpt-4o-mini",
+        SYNTHESIZER_MODEL: "openai/gpt-4o-mini",
+        OPENAI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
+      },
+      permissions: [
+        {
+          actions: ["secretsmanager:GetSecretValue"],
+          resources: ["arn:aws:secretsmanager:ap-southeast-1:668889064034:secret:/amplify/secrets/*"],
+        },
+      ],
+    });
+
+    return {
+      api: chatFunction.url,
+    };
+  },
+});

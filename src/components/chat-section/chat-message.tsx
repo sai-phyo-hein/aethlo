@@ -50,8 +50,6 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
   const isUser = message.role === "user";
   const [isThinkingExpanded, setIsThinkingExpanded] = useState(true); // Auto-expand for streaming
 
-  console.log('[ChatMessage] Rendering message:', message.id, 'role:', message.role, 'content:', message.content);
-
   return (
     <div className={`flex gap-4 ${isUser ? "justify-end" : "justify-start"}`}>
       {!isUser && (
