@@ -1,24 +1,25 @@
+import { NavTopBar } from "./components/nav-top-bar";
+import { SessionBar } from "./components/session-bar";
+import { ChatInterface } from "./components/chat-section";
+import { useState } from "react";
 import "./App.css";
 
 function App() {
-  return (
-    <main>
-      <h1>CMU Communication Intelligence</h1>
-      
-      <div className="card">
-        <h2>Welcome</h2>
-        <p>Chat application coming soon...</p>
-      </div>
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
-      <div className="info">
-        <p>Application stack:</p>
-        <ul>
-          <li>Frontend: React + TypeScript + Vite</li>
-          <li>Backend: SST + Golang Lambda (coming soon)</li>
-          <li>Auth: AWS Amplify (Cognito)</li>
-        </ul>
+  return (
+    <div className="app-container bg-white dark:bg-zinc-900">
+      <NavTopBar />
+      <div className="app-layout">
+        <SessionBar 
+          isCollapsed={sidebarCollapsed} 
+          onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
+        />
+        <main className="main-content bg-white dark:bg-zinc-900">
+          <ChatInterface />
+        </main>
       </div>
-    </main>
+    </div>
   );
 }
 

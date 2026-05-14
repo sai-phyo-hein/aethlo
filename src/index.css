@@ -1,65 +1,119 @@
-body {
-  margin: 0;
-  background: linear-gradient(180deg, rgb(117, 81, 194), rgb(255, 255, 255));
-  display: flex;
-  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;
-  height: 100vh;
-  width: 100vw;
-  justify-content: center;
-  align-items: center;
+@import "tailwindcss";
+
+@variant dark (.dark &);
+
+@theme {
+  --color-slate-100: #111216;
+  --color-slate-200: #22242c;
+  --color-slate-300: #333642;
+  --color-slate-400: #434858;
+  --color-slate-500: #555b6e;
+  --color-slate-600: #707891;
+  --color-slate-700: #949aac;
+  --color-slate-800: #b8bbc8;
+  --color-slate-900: #dbdde3;
+  
+  --color-teal-100: #192525;
+  --color-teal-200: #324b49;
+  --color-teal-300: #4b706e;
+  --color-teal-400: #649593;
+  --color-teal-500: #89b0ae;
+  --color-teal-600: #a0bfbe;
+  --color-teal-700: #b7cfce;
+  --color-teal-800: #cfdfde;
+  --color-teal-900: #e7efef;
+  
+  --color-cyan-100: #193b33;
+  --color-cyan-200: #327567;
+  --color-cyan-300: #4bb09a;
+  --color-cyan-400: #84cabb;
+  --color-cyan-500: #bee3db;
+  --color-cyan-600: #cce9e3;
+  --color-cyan-700: #d8eeea;
+  --color-cyan-800: #e5f4f1;
+  --color-cyan-900: #f2f9f8;
+  
+  --color-snow-100: #362d2d;
+  --color-snow-200: #6d5b5b;
+  --color-snow-300: #9f8c8c;
+  --color-snow-400: #cdc3c3;
+  --color-snow-500: #faf9f9;
+  --color-snow-600: #fbfbfb;
+  --color-snow-700: #fcfcfc;
+  --color-snow-800: #fdfdfd;
+  --color-snow-900: #fefefe;
+  
+  --color-peach-100: #582300;
+  --color-peach-200: #af4600;
+  --color-peach-300: #ff6b08;
+  --color-peach-400: #ffa060;
+  --color-peach-500: #ffd6ba;
+  --color-peach-600: #ffddc6;
+  --color-peach-700: #ffe5d4;
+  --color-peach-800: #ffeee2;
+  --color-peach-900: #fff6f1;
 }
 
-main {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-}
+@layer base {
+  :root {
+    --background: 255 255 255;
+    --foreground: 25 25 28;
+    --card: 255 255 255;
+    --card-foreground: 25 25 28;
+    --popover: 255 255 255;
+    --popover-foreground: 25 25 28;
+    --primary: 75 176 154; /* #4bb09a */
+    --primary-foreground: 255 255 255;
+    --secondary: 245 245 247;
+    --secondary-foreground: 25 25 28;
+    --muted: 245 245 247;
+    --muted-foreground: 115 115 120;
+    --accent: 245 245 247;
+    --accent-foreground: 25 25 28;
+    --destructive: 239 68 68;
+    --destructive-foreground: 255 255 255;
+    --border: 229 229 234;
+    --input: 229 229 234;
+    --ring: 75 176 154; /* #4bb09a */
+    --radius: 0.5rem;
+  }
 
-button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  background-color: #1a1a1a;
-  cursor: pointer;
-  transition: border-color 0.25s;
-  color: white;
-}
-button:hover {
-  border-color: #646cff;
-}
-button:focus,
-button:focus-visible {
-  outline: 4px auto -webkit-focus-ring-color;
-}
+  [data-theme="dark"],
+  .dark {
+    --background: 25 25 28;
+    --foreground: 250 250 250;
+    --card: 39 39 42;
+    --card-foreground: 250 250 250;
+    --popover: 39 39 42;
+    --popover-foreground: 250 250 250;
+    --primary: 75 176 154; /* #4bb09a */
+    --primary-foreground: 255 255 255;
+    --secondary: 39 39 42;
+    --secondary-foreground: 250 250 250;
+    --muted: 39 39 42;
+    --muted-foreground: 161 161 170;
+    --accent: 39 39 42;
+    --accent-foreground: 250 250 250;
+    --destructive: 239 68 68;
+    --destructive-foreground: 250 250 250;
+    --border: 63 63 70;
+    --input: 63 63 70;
+    --ring: 137 176 174; /* muted_teal */
+  }
 
-ul {
-  padding-inline-start: 0;
-  margin-block-start: 0;
-  margin-block-end: 0;
-  list-style-type: none;
-  display: flex;
-  flex-direction: column;
-  margin: 8px 0;
-  border: 1px solid black;
-  gap: 1px;
-  background-color: black;
-  border-radius: 8px;
-  overflow: auto;
-}
+  html, body, #root {
+    @apply h-full w-full;
+  }
 
-li {
-  background-color: white;
-  padding: 8px;
-}
+  body {
+    @apply bg-white font-sans;
+  }
 
-li:hover {
-  background: #dadbf9;
-}
+  [data-theme="dark"] body {
+    @apply bg-slate-900 text-slate-100;
+  }
 
-a {
-  font-weight: 800;
-  text-decoration: none;
+  a {
+    @apply font-bold no-underline;
+  }
 }
