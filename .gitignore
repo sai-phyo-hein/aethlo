@@ -29,10 +29,9 @@ amplify_outputs*
 amplifyconfiguration*
 amplify/.env
 
-# Go Lambda builds
-amplify/functions/**/bootstrap
-amplify/functions/**/*.zip
-amplify/functions/**/go.sum
+# sst
+.sst
+
 
 # pnpm
 pnpm-lock.yaml

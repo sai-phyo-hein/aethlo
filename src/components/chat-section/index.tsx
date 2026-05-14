@@ -1,7 +1,8 @@
 import { useState, useRef } from "react";
 import { ChatMessage } from "./chat-message";
 import { ChatInput } from "./chat-input";
-import { LAMBDA_URLS } from "../../lambdaBackendUrls";
+import { useChatStore } from "@/store/useChatStore";
+import { callLambdaChatHandler } from "@/services/lambda-chat";
 
 export interface Message {
   id: string;
@@ -29,82 +30,10 @@ export const ChatInterface = () => {
       timestamp: new Date(),
     },
   ]);
-  const [isLoading, setIsLoading] = useState(false);
+  const { chatProcessing } = useChatStore();
+  const { setChatProcessing } = useChatStore();
+
   const currentAssistantMessageId = useRef<string | null>(null);
-
-  const addThinkingStep = (step: string, message: string, details?: any, status: ThinkingStep['status'] = 'running') => {
-    if (!currentAssistantMessageId.current) return;
-
-    setMessages((prev) =>
-      prev.map((msg) =>
-        msg.id === currentAssistantMessageId.current
-          ? {
-              ...msg,
-              thinkingSteps: [
-                ...(msg.thinkingSteps || []),
-                {
-                  step,
-                  message,
-                  timestamp: new Date(),
-                  details,
-                  status,
-                },
-              ],
-            }
-          : msg
-      )
-    );
-  };
-
-  const updateLastThinkingStep = (updates: Partial<ThinkingStep>) => {
-    if (!currentAssistantMessageId.current) return;
-
-    setMessages((prev) =>
-      prev.map((msg) => {
-        if (msg.id !== currentAssistantMessageId.current) return msg;
-        
-        const steps = msg.thinkingSteps || [];
-        if (steps.length === 0) return msg;
-        
-        const updatedSteps = [...steps];
-        updatedSteps[updatedSteps.length - 1] = {
-          ...updatedSteps[updatedSteps.length - 1],
-          ...updates,
-        };
-        
-        return {
-          ...msg,
-          thinkingSteps: updatedSteps,
-        };
-      })
-    );
-  };
-
-  const updateAssistantMessage = (content: string) => {
-    console.log('[updateAssistantMessage] Called with content length:', content?.length);
-    console.log('[updateAssistantMessage] currentAssistantMessageId:', currentAssistantMessageId.current);
-    console.log('[updateAssistantMessage] currentAssistantMessageId type:', typeof currentAssistantMessageId.current);
-    
-    if (!currentAssistantMessageId.current) {
-      console.warn('[updateAssistantMessage] No current assistant message ID, returning early');
-      return;
-    }
-
-    setMessages((prev) => {
-      console.log('[updateAssistantMessage] Updating messages, prev count:', prev.length);
-      console.log('[updateAssistantMessage] Looking for ID:', currentAssistantMessageId.current);
-      
-      const updated = prev.map((msg) => {
-        const matches = msg.id === currentAssistantMessageId.current;
-        console.log(`[updateAssistantMessage] Checking msg.id=${msg.id} (${typeof msg.id}) === ${currentAssistantMessageId.current} (${typeof currentAssistantMessageId.current}): ${matches}`);
-        
-        return matches ? { ...msg, content } : msg;
-      });
-      
-      console.log('[updateAssistantMessage] Updated messages, new count:', updated.length);
-      return updated;
-    });
-  };
 
   const handleSendMessage = async (content: string) => {
     // Add user message
@@ -115,7 +44,7 @@ export const ChatInterface = () => {
       timestamp: new Date(),
     };
     setMessages((prev) => [...prev, newMessage]);
-    setIsLoading(true);
+    setChatProcessing(true);
 
     // Create placeholder assistant message
     const assistantMessageId = (Date.now() + 1).toString();
@@ -131,19 +60,61 @@ export const ChatInterface = () => {
     setMessages((prev) => [...prev, assistantMessage]);
 
     try {
-      // Get the Lambda function URL (use streaming endpoint)
-      const functionUrl = LAMBDA_URLS.kgReasoningHandlerStreaming || LAMBDA_URLS.kgReasoningHandler;
-      
-      if (!functionUrl) {
-        throw new Error('Lambda function URL not configured. Please add it to src/lambdaBackendUrls.ts');
-      }
+      await callLambdaChatHandler(
+        {
+          message: content,
+          request_id: assistantMessageId,
+        },
+        (chunk) => {
+          console.log("Received chunk from Lambda:", chunk); // verify chunks arrive
+          
+          setMessages((prev) =>
+            prev.map((msg) => {
+              if (msg.id !== assistantMessageId) return msg;
 
-      console.log('[handleSendMessage] Calling Lambda at URL:', functionUrl);
+              switch (chunk.type) {
+                case "thinking":
+                  return {
+                    ...msg,
+                    thinkingSteps: [
+                      ...(msg.thinkingSteps || []),
+                      { step: "thinking", message: "Thinking...", timestamp: new Date(), status: "running" },
+                    ],
+                  };
+
+                case "processing":
+                  return {
+                    ...msg,
+                    thinkingSteps: [
+                      ...(msg.thinkingSteps || []),
+                      { step: "processing", message: "Processing...", timestamp: new Date(), status: "running" },
+                    ],
+                  };
+
+                case "response":
+                  return {
+                    ...msg,
+                    content: chunk.data?.message || msg.content, // ← matches Lambda's shape
+                    thinkingSteps: (msg.thinkingSteps || []).map(s => ({ ...s, status: "complete" })),
+                  };
+
+                case "error":
+                  return { ...msg, content: chunk.message || "An error occurred." };
+
+                default:
+                  return msg;
+              }
+            })
+          );
+        }
+      );
+
     } catch (error) {
       console.error("Error calling Lambda:", error);
-      updateAssistantMessage("I apologize, but I encountered an error while processing your request. Please try again.");
-      setIsLoading(false);
+      setChatProcessing(false);
       currentAssistantMessageId.current = null;
+    } finally {
+      setChatProcessing(false);
     }
   };
 
@@ -165,7 +136,6 @@ export const ChatInterface = () => {
         ) : (
           <div className="space-y-6">
             {messages.map((message) => {
-              console.log('[Render] Rendering message:', message.id, 'content length:', message.content?.length, 'first 50 chars:', message.content?.substring(0, 50));
               return <ChatMessage key={message.id} message={message} />;
             })}
           </div>
@@ -174,7 +144,7 @@ export const ChatInterface = () => {
 
       {/* Input area */}
       <div className="border-t px-4 py-4 border-zinc-200 dark:border-zinc-800">
-        <ChatInput onSend={handleSendMessage} disabled={isLoading} />
+        <ChatInput onSend={handleSendMessage} disabled={chatProcessing} />
       </div>
     </div>
   );

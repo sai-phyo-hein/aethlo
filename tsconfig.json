@@ -22,11 +22,24 @@
     "noFallthroughCasesInSwitch": true,
 
     /* Path Aliases */
+    "types": ["node"],
     "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@utils/*": ["./packages/kg-reasoning/utils/*"],
+      "sst/*": ["./.sst/platform/src/components/*"],
+      "sst": ["./.sst/platform/src/index.d.ts"]
     }
   },
-  "include": ["src"],
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "sst.config.ts",
+    "sst-env.d.ts",
+    ".sst/platform/config.d.ts",
+    ".sst/platform/src/global.d.ts",
+    "packages/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "build", ".sst/dist"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

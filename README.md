@@ -87,13 +87,11 @@ AWS_PROFILE=<name> aws secretsmanager create-secret --name /amplify/secrets/OPEN
 
 Replace the placeholder values with your actual credentials. See `amplify/.env.example` for reference.
 
-4. **Build the Go Lambda function**
+4. **Build the SST Lambda function**
 
 ```bash
-cd amplify/functions/kg-reasoning-handler
-make deps
-make build
-cd ../../..
+cd cmu-comm-intelligence
+AWS_PROFILE=<name> npx sst deploy --stage <stack_name>
 ```
 
 5. **Start the development server**
