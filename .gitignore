@@ -27,6 +27,16 @@ dist-ssr
 .amplify
 amplify_outputs*
 amplifyconfiguration*
+amplify/.env
+
+# Go Lambda builds
+amplify/functions/**/bootstrap
+amplify/functions/**/*.zip
+amplify/functions/**/go.sum
 
 # pnpm
 pnpm-lock.yaml
+
+
+# env
+.env

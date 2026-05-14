@@ -1,0 +1,66 @@
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import { SessionItem } from "./session-item";
+import { NewChatButton } from "./new-chat-button";
+
+interface Session {
+  id: string;
+  title: string;
+  timestamp: string;
+}
+
+interface SessionBarProps {
+  isCollapsed: boolean;
+  onToggleCollapse: () => void;
+}
+
+export const SessionBar = ({ isCollapsed, onToggleCollapse }: SessionBarProps) => {
+  // Mock data - replace with actual data from props/context
+  const [sessions] = useState<Session[]>([]);
+
+  const [selectedSessionId, setSelectedSessionId] = useState<string>(sessions[0]?.id || "");
+
+  return (
+    <aside
+      className={`flex flex-col h-full transition-all duration-300 ease-in-out overflow-hidden bg-zinc-50 border-r border-zinc-200 dark:bg-zinc-900 dark:border-zinc-800 ${
+        isCollapsed ? "w-16" : "w-64"
+      }`}
+    >
+      {/* Header with toggle button */}
+      <div className="flex flex-row items-center justify-between p-3 flex-shrink-0 border-zinc-200 dark:border-zinc-800">
+        {!isCollapsed && (
+          <h3 className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
+            <span className="whitespace-nowrap">Chats</span>
+          </h3>
+        )}
+        <Button
+          onClick={onToggleCollapse}
+          size="icon"
+          variant="ghost"
+          className="h-8 w-8 rounded-md hover:bg-zinc-200 text-zinc-600 dark:hover:bg-zinc-800 dark:text-zinc-400"
+          aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+        >
+          {isCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+        </Button>
+      </div>
+
+      {/* New Chat Button */}
+      {!isCollapsed && <NewChatButton />}
+
+      {/* Sessions list */}
+      {!isCollapsed && (
+        <div className="flex flex-col flex-1 overflow-y-auto px-2 py-2 gap-1">
+          {sessions.map((session) => (
+            <SessionItem
+              key={session.id}
+              session={session}
+              isSelected={selectedSessionId === session.id}
+              onSelect={setSelectedSessionId}
+            />
+          ))}
+        </div>
+      )}
+    </aside>
+  );
+};
