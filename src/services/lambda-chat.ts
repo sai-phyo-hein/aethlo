@@ -36,7 +36,6 @@ export const callLambdaChatHandler = async (
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let chunkCount = 0;
 
   while (true) {
     let done: boolean, value: Uint8Array | undefined;
