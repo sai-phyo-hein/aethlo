@@ -24,21 +24,13 @@
     "types": ["node"],
     "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"],
-      "@utils/*": ["./packages/kg-reasoning/utils/*"],
-      "sst/*": ["./.sst/platform/src/components/*"],
-      "sst": ["./.sst/platform/src/index.d.ts"]
+      "@/*": ["./src/*"]
     }
   },
   "include": [
     "src/**/*.ts",
-    "src/**/*.tsx",
-    "sst.config.ts",
-    "sst-env.d.ts",
-    ".sst/platform/config.d.ts",
-    ".sst/platform/src/global.d.ts",
-    "packages/**/*.ts"
+    "src/**/*.tsx"
   ],
-  "exclude": ["node_modules", "dist", "build", ".sst/dist"],
+  "exclude": ["node_modules", "dist", "build", ".sst", "sst.config.ts", "amplify"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }
