@@ -1,5 +1,6 @@
 import { ChatOpenAI } from "@langchain/openai";
 import { SecretsManagerClient, GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
+import { OpenAI } from "openai";
 
 const secretsClient = new SecretsManagerClient({ region: "ap-southeast-1" });
 let cachedSecrets: Record<string, string> = {};
@@ -53,4 +54,29 @@ export async function getReasoningLLM(llmProvider: string, llm_model: string, te
     };
 
     return new ChatOpenAI(kwargs);
+}
+
+
+export async function getEmbeddingClient() {
+    // Return an OpenAI-compatible client configure for the active Embedding provider
+    const provider = process.env.EMBEDDING_PROVIDER || "openai";
+    const apiKeyEnvVar: string = _PROVIDER_API_KEY_ENV_VARS[provider];
+    if (!apiKeyEnvVar) {
+        throw new Error(`Unsupported embedding provider: ${provider}`);
+    }
+    const baseUrl = _PROVIDER_BASE_URLS[provider];
+    if (!baseUrl) {
+        throw new Error(`Base URL not defined for provider: ${provider}`);
+    }
+    const apiKey = await fetchSecret(apiKeyEnvVar);
+
+    const kwargs: any = {
+        apiKey,
+        configuration: {
+            baseURL: baseUrl
+        }
+    };
+
+    // For now we return a ChatOpenAI client since it can handle both chat and embedding requests with the right configuration
+    return new OpenAI(kwargs);
 }

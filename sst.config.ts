@@ -16,6 +16,7 @@ export default $config({
       handler: "packages/kg-reasoning/index.handler",
       streaming: true,
       url: true,
+      timeout: "3 minutes",
       environment: {
         REASONING_PROVIDER: "openrouter",
         ORCHESTRATOR_MODEL: "openai/gpt-4o-mini",
