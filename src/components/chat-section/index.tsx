@@ -118,9 +118,9 @@ export const ChatInterface = () => {
   };
 
   return (
-    <div className="flex flex-col h-full max-w-4xl mx-auto w-full">
+    <div className="flex flex-col h-full max-w-4xl mx-auto w-full relative">
       {/* Messages area */}
-      <div className="flex-1 overflow-y-auto px-4 py-6">
+      <div className="flex-1 overflow-y-auto px-4 py-6 pb-24">
         {messages.length === 0 ? (
           <div className="flex items-center justify-center h-full">
             <div className="text-center">
@@ -141,9 +141,11 @@ export const ChatInterface = () => {
         )}
       </div>
 
-      {/* Input area */}
-      <div className="border-t px-4 py-4 border-zinc-200 dark:border-zinc-800">
-        <ChatInput onSend={handleSendMessage} disabled={chatProcessing} />
+      {/* Input area - Fixed at bottom */}
+      <div className="absolute bottom-0 left-0 right-0 border-t px-4 py-4 border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+        <div className="max-w-4xl mx-auto">
+          <ChatInput onSend={handleSendMessage} disabled={chatProcessing} />
+        </div>
       </div>
     </div>
   );
