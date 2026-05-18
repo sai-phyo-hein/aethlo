@@ -21,7 +21,8 @@ import {
   getAllCommunityIds,
 } from "./tools/qdrant_tools";
 
-import { getTopConnectedNodesTool, getCommunitiesFromRelationshipsTool } from "./tools/neo4j_tools";
+// TODO: Import neo4j tools when ready:
+// import { getTopConnectedNodesTool, getCommunitiesFromRelationshipsTool } from "./tools/neo4j_tools";
 
 const ORCHESTRATOR_SYSTEM_PROMPT = `You are an Orchestrator Agent for a knowledge graph reasoning system.
 
@@ -189,8 +190,9 @@ export class OrchestratorAgent {
         getLabelsByGroup,
         getEntitiesByLabels,
         getAllCommunityIds,
-        getTopConnectedNodesTool,
-        getCommunitiesFromRelationshipsTool,
+        // TODO: Add neo4j tools when ready:
+        // getTopConnectedNodesTool,
+        // getCommunitiesFromRelationshipsTool,
       ];
 
       // Create agent using langgraph
@@ -826,14 +828,20 @@ Select up to 5 most relevant labels. Use exact label names from the list above.`
 
   /**
    * Build a fallback plan seeded by the top 20 most connected nodes.
+   * 
+   * TODO: Implement Neo4j connectivity query when neo4j_tools are ready.
    */
   private async createConnectivityFallbackPlan(): Promise<OrchestratorPlan> {
     try {
-      const topNodesJson = await getTopConnectedNodesTool.invoke({});
-      const topNodes = JSON.parse(topNodesJson);
-      const topIds = (topNodes as any[])
-        .filter((node: any) => node.canonical_id)
-        .map((node: any) => node.canonical_id);
+      // TODO: Query Neo4j for the top 20 most connected nodes
+      // const topNodesJson = await getTopConnectedNodesTool.invoke({});
+      // const topNodes = JSON.parse(topNodesJson);
+      // const topIds = (topNodes as any[])
+      //   .filter((node: any) => node.canonical_id)
+      //   .map((node: any) => node.canonical_id);
+      
+      // For now, return empty fallback until neo4j_tools are implemented
+      const topIds: string[] = [];
 
       console.log(`[Connectivity Fallback] Found ${topIds.length} top-connected nodes`);
 
