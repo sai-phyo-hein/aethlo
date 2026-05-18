@@ -21,12 +21,22 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
     }
   };
 
+  const getNodeLabel = (stepName: string) => {
+    // Capitalize and format node names
+    const labels: Record<string, string> = {
+      orchestrator: "🎯 Orchestrator",
+      workers: "⚙️  Workers",
+      synthesizer: "📝 Synthesizer",
+    };
+    return labels[stepName] || stepName;
+  };
+
   return (
     <div className="mb-1.5">
       <div className="flex items-center gap-2">
         {getStatusIcon()}
         <span className="text-xs text-zinc-700 dark:text-zinc-300 flex-1">
-          {step.message}
+          <strong>{getNodeLabel(step.step)}:</strong> {step.message}
         </span>
         {step.details && (
           <button

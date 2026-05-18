@@ -72,6 +72,66 @@ export const ChatInterface = () => {
               if (msg.id !== assistantMessageId) return msg;
 
               switch (chunk.type) {
+                case "node_start":
+                  // Stream when a node starts (orchestrator, workers, synthesizer)
+                  return {
+                    ...msg,
+                    thinkingSteps: [
+                      ...(msg.thinkingSteps || []),
+                      { 
+                        step: chunk.node || "unknown", 
+                        message: chunk.message, 
+                        timestamp: new Date(), 
+                        status: "running",
+                        details: chunk.details,
+                      },
+                    ],
+                  };
+
+                case "node_progress":
+                  // Stream progress updates from a node
+                  const existingSteps = msg.thinkingSteps || [];
+                  const nodeIndex = existingSteps.findIndex(
+                    s => s.step === chunk.node && s.status === "running"
+                  );
+                  
+                  if (nodeIndex >= 0) {
+                    // Update existing step
+                    const updatedSteps = [...existingSteps];
+                    updatedSteps[nodeIndex] = {
+                      ...updatedSteps[nodeIndex],
+                      message: chunk.message,
+                      details: chunk.details,
+                    };
+                    return { ...msg, thinkingSteps: updatedSteps };
+                  } else {
+                    // Add new progress step
+                    return {
+                      ...msg,
+                      thinkingSteps: [
+                        ...existingSteps,
+                        { 
+                          step: chunk.node || "progress", 
+                          message: chunk.message, 
+                          timestamp: new Date(), 
+                          status: "running",
+                          details: chunk.details,
+                        },
+                      ],
+                    };
+                  }
+
+                case "node_complete":
+                  // Mark a node as complete
+                  return {
+                    ...msg,
+                    thinkingSteps: (msg.thinkingSteps || []).map(s => 
+                      s.step === chunk.node && s.status === "running"
+                        ? { ...s, status: "complete", message: chunk.message, details: chunk.details }
+                        : s
+                    ),
+                  };
+
                 case "thinking":
                   return {
                     ...msg,
@@ -93,7 +153,7 @@ export const ChatInterface = () => {
                 case "response":
                   return {
                     ...msg,
-                    content: chunk.data?.message || msg.content, // ← matches Lambda's shape
+                    content: chunk.data?.answer || chunk.data?.message || msg.content,
                     thinkingSteps: (msg.thinkingSteps || []).map(s => ({ ...s, status: "complete" })),
                   };
 

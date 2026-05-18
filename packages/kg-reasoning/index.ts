@@ -78,6 +78,16 @@ export const handler = awslambda.streamifyResponse(
                 llm_model_orchestrator: orchestrator_model,
                 llm_model_worker: worker_model,
                 llm_model_synthesizer: synthesizer_model,
+                streamCallback: async (event) => {
+                    // Stream each node event to the client
+                    responseStream.write(JSON.stringify({
+                        type: event.type,
+                        request_id,
+                        node: event.node,
+                        message: event.message,
+                        details: event.details,
+                    }) + pad + "\n");
+                },
             });
 
             // Stream progress updates
