@@ -1,4 +1,4 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import { ChatMessage } from "./chat-message";
 import { ChatInput } from "./chat-input";
 import { useChatStore } from "@/store/useChatStore";
@@ -34,6 +34,12 @@ export const ChatInterface = () => {
   const { setChatProcessing } = useChatStore();
 
   const currentAssistantMessageId = useRef<string | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  // Scroll to bottom when messages change
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages]);
 
   const handleSendMessage = async (content: string) => {
     // Add user message
@@ -197,6 +203,7 @@ export const ChatInterface = () => {
             {messages.map((message) => {
               return <ChatMessage key={message.id} message={message} />;
             })}
+            <div ref={messagesEndRef} />
           </div>
         )}
       </div>
