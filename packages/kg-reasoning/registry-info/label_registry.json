@@ -1,0 +1,18 @@
+{
+  "collection_name": "ci_label_registry",
+  "description": "Label registry for entity types",
+  "triple_role": "label",
+  "vector_name": "label",
+  "sparse_vector_name": "label_vector",
+  "vector_config": {
+    "datatype": "float32",
+    "distance": "Cosine",
+    "hnsw_config": {
+      "ef_construct": 256,
+      "m": 24,
+      "payload_m": 24
+    },
+    "on_disk": false,
+    "size": 1536
+  }
+}

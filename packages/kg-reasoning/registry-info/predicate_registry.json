@@ -1,0 +1,20 @@
+{
+  "collection_name": "ci_predicate_registry",
+  "description": "Predicate registry for relationship predicates",
+  "triple_role": "predicate",
+  "vector_name": "predicate",
+  "vector_name_en": "predicate_en",
+  "vector_name_th": "predicate_th",
+  "sparse_vector_name": "predicate_vector",
+  "vector_config": {
+    "datatype": "float32",
+    "distance": "Cosine",
+    "hnsw_config": {
+      "ef_construct": 256,
+      "m": 24,
+      "payload_m": 24
+    },
+    "on_disk": false,
+    "size": 1536
+  }
+}

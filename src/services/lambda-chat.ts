@@ -2,7 +2,7 @@ import { LAMBDA_URLS } from "../lambdaBackendUrls";
 
 export interface ChatRequest {
   message: string;
-  request_id: string;
+  requestId: string;
 }
 
 export interface ChatResponse {

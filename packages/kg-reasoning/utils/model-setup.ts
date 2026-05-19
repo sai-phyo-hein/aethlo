@@ -6,65 +6,121 @@ const secretsClient = new SecretsManagerClient({ region: "ap-southeast-1" });
 let cachedSecrets: Record<string, string> = {};
 
 export async function fetchSecret(secretName: string): Promise<string> {
-    if (cachedSecrets[secretName]) return Promise.resolve(cachedSecrets[secretName]);
-
-    const command = new GetSecretValueCommand({ SecretId: `/amplify/secrets/${secretName}` });
-    const response = await secretsClient.send(command);
-
-    if (!response.SecretString) {
-        throw new Error(`Secret ${secretName} has no string value`);
+    if (cachedSecrets[secretName]) {
+        console.log(`[Secrets Manager] Using cached secret: ${secretName}`);
+        return Promise.resolve(cachedSecrets[secretName]);
     }
 
-    cachedSecrets[secretName] = response.SecretString;
-    return response.SecretString;
+    console.log(`[Secrets Manager] Fetching secret: /amplify/secrets/${secretName}`);
+    const command = new GetSecretValueCommand({ SecretId: `/amplify/secrets/${secretName}` });
+    
+    try {
+        const response = await secretsClient.send(command);
+
+        if (!response.SecretString) {
+            console.error(`[Secrets Manager] ❌ Secret ${secretName} has no string value`);
+            throw new Error(`Secret ${secretName} has no string value`);
+        }
+
+        console.log(`[Secrets Manager] ✓ Secret retrieved successfully: ${secretName}`);
+        cachedSecrets[secretName] = response.SecretString;
+        return response.SecretString;
+    } catch (error) {
+        console.error(`[Secrets Manager] ❌ Failed to fetch secret ${secretName}:`, error);
+        throw error;
+    }
 }
 
-const _PROVIDER_API_KEY_ENV_VARS: Record<string, string> = {
+const PROVIDER_API_KEY_ENV_VARS: Record<string, string> = {
     "openrouter": "OPENROUTER_API_KEY",
     "groq": "GROQ_API_KEY",
     "nvidia": "NVIDIA_API_KEY",
     "openai": "OPENAI_API_KEY",
 }
 
-const _PROVIDER_BASE_URLS: Record<string, string> = {
+const PROVIDER_BASE_URLS: Record<string, string> = {
     "openrouter": "https://openrouter.ai/api/v1",
     "groq": "https://api.groq.com/openai/v1",
     "nvidia": "https://integrate.api.nvidia.com/v1",
     "openai": "https://api.openai.com/v1",
 }
 
-export async function getReasoningLLM(llmProvider: string, llm_model: string, temperature: number = 0.1) {
-    const apiKeyEnvVar: string = _PROVIDER_API_KEY_ENV_VARS[llmProvider];
+export async function getReasoningLLM(llmProvider: string, llmModel: string, temperature: number = 0.1) {
+    console.log("[Model Setup] ── Configuration ──────────────────────────");
+    console.log("[Model Setup] Provider:", llmProvider);
+    console.log("[Model Setup] Model:", llmModel);
+    console.log("[Model Setup] Temperature:", temperature);
+    
+    const apiKeyEnvVar: string = PROVIDER_API_KEY_ENV_VARS[llmProvider];
     if (!apiKeyEnvVar) {
+        console.error("[Model Setup] ❌ Unsupported LLM provider:", llmProvider);
         throw new Error(`Unsupported LLM provider: ${llmProvider}`);
     }
-    const baseUrl = _PROVIDER_BASE_URLS[llmProvider];
+    console.log("[Model Setup] API Key Secret Name:", apiKeyEnvVar);
+    
+    const baseUrl = PROVIDER_BASE_URLS[llmProvider];
     if (!baseUrl) {
+        console.error("[Model Setup] ❌ Base URL not defined for provider:", llmProvider);
         throw new Error(`Base URL not defined for provider: ${llmProvider}`);
     }
+    console.log("[Model Setup] Base URL:", baseUrl);
+    
+    console.log("[Model Setup] Fetching API key from AWS Secrets Manager...");
     const apiKey = await fetchSecret(apiKeyEnvVar);
+    console.log("[Model Setup] ✓ API key retrieved successfully from Secrets Manager");
+    console.log("[Model Setup] API key length:", apiKey.length, "characters");
 
     const kwargs: any = {
-        model: llm_model,
+        model: llmModel,
         temperature,
         apiKey,
         configuration: {
             baseURL: baseUrl
-        }
+        },
+        timeout: 60000, // 60 second timeout to prevent hanging
+        maxRetries: 2, // Retry failed requests up to 2 times
     };
 
-    return new ChatOpenAI(kwargs);
+    console.log("[Model Setup] Creating ChatOpenAI instance...");
+    const llm = new ChatOpenAI(kwargs);
+    console.log("[Model Setup] ✓ ChatOpenAI instance created successfully");
+    
+    // Add callbacks to log requests/responses for debugging
+    llm.callbacks = [{
+        handleLLMStart: async (_llm, prompts) => {
+            console.log("[LLM Request] Making request to", baseUrl);
+            console.log("[LLM Request] Model:", llmModel);
+            console.log("[LLM Request] Prompt count:", prompts.length);
+            if (prompts.length > 0) {
+                const firstPrompt = JSON.stringify(prompts[0]).substring(0, 500);
+                console.log("[LLM Request] First prompt preview:", firstPrompt);
+            }
+        },
+        handleLLMEnd: async (output) => {
+            console.log("[LLM Response] ✓ Request completed successfully");
+            console.log("[LLM Response] Generations:", output.generations.length);
+        },
+        handleLLMError: async (error) => {
+            console.error("[LLM Error] Request failed:", error.message);
+            console.error("[LLM Error] Status:", (error as any).status);
+            console.error("[LLM Error] Code:", (error as any).code);
+        }
+    }];
+    
+    console.log("[Model Setup] ────────────────────────────────────────────");
+
+    return llm;
 }
 
 
 export async function getEmbeddingClient() {
     // Return an OpenAI-compatible client configure for the active Embedding provider
     const provider = process.env.EMBEDDING_PROVIDER || "openai";
-    const apiKeyEnvVar: string = _PROVIDER_API_KEY_ENV_VARS[provider];
+    const apiKeyEnvVar: string = PROVIDER_API_KEY_ENV_VARS[provider];
     if (!apiKeyEnvVar) {
         throw new Error(`Unsupported embedding provider: ${provider}`);
     }
-    const baseUrl = _PROVIDER_BASE_URLS[provider];
+    const baseUrl = PROVIDER_BASE_URLS[provider];
     if (!baseUrl) {
         throw new Error(`Base URL not defined for provider: ${provider}`);
     }

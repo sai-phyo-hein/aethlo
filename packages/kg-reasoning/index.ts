@@ -1,5 +1,5 @@
 import { Context } from "aws-lambda";
-import { runMultiAgentWorkflow } from "./workflows/multi-agent_workflow";
+import { runMultiAgentWorkflow } from "./workflows/multi-agent-workflow";
 
 
 interface CallerEvent {
@@ -27,7 +27,7 @@ export const handler = awslambda.streamifyResponse(
             ? JSON.parse(Buffer.from(event.body, "base64").toString("utf-8"))
             : typeof event.body === "string" ? JSON.parse(event.body) : event.body;
 
-        const request_id = body?.request_id || undefined;
+        const requestId = body?.request_id || undefined;
         const userMessage = body?.message || "Hello";
 
         const metadata = {
@@ -42,47 +42,48 @@ export const handler = awslambda.streamifyResponse(
             // Initialize workflow
             responseStream.write(JSON.stringify({ 
                 type: "initializing", 
-                request_id, 
+                requestId: requestId, 
                 message: "Starting multi-agent KG reasoning workflow..." 
             }) + pad + "\n");
 
             // Get configuration from environment
-            const llm_provider = process.env.REASONING_PROVIDER || "openrouter";
-            const orchestrator_model = process.env.ORCHESTRATOR_MODEL || "anthropic/claude-3.5-sonnet";
-            const worker_model = process.env.WORKER_MODEL || "anthropic/claude-3.5-sonnet";
-            const synthesizer_model = process.env.SYNTHESIZER_MODEL || "anthropic/claude-3.5-sonnet";
+            const llmProvider = process.env.REASONING_PROVIDER || "openrouter";
+            const orchestratorModel = process.env.ORCHESTRATOR_MODEL || "anthropic/claude-3.5-sonnet";
+            const workerModel = process.env.WORKER_MODEL || "anthropic/claude-3.5-sonnet";
+            const synthesizerModel = process.env.SYNTHESIZER_MODEL || "anthropic/claude-3.5-sonnet";
 
             responseStream.write(JSON.stringify({ 
                 type: "ready", 
-                request_id, 
+                requestId: requestId, 
                 message: "Configuration loaded",
                 config: {
-                    provider: llm_provider,
-                    orchestrator_model,
-                    worker_model,
-                    synthesizer_model
+                    provider: llmProvider,
+                    orchestratorModel: orchestratorModel,
+                    workerModel: workerModel,
+                    synthesizerModel: synthesizerModel
                 }
             }) + pad + "\n");
 
             // Execute the multi-agent workflow
             responseStream.write(JSON.stringify({ 
                 type: "processing", 
-                request_id, 
+                requestId: requestId, 
                 message: "Running orchestrator → workers → synthesizer workflow",
                 query: userMessage
             }) + pad + "\n");
 
             const finalState = await runMultiAgentWorkflow({
-                user_query: userMessage,
-                llm_provider,
-                llm_model_orchestrator: orchestrator_model,
-                llm_model_worker: worker_model,
-                llm_model_synthesizer: synthesizer_model,
+                userQuery: userMessage,
+                requestId: requestId,
+                llmProvider: llmProvider,
+                llmModelOrchestrator: orchestratorModel,
+                llmModelWorker: workerModel,
+                llmModelSynthesizer: synthesizerModel,
                 streamCallback: async (event) => {
                     // Stream each node event to the client
                     responseStream.write(JSON.stringify({
                         type: event.type,
-                        request_id,
+                        requestId: requestId,
                         node: event.node,
                         message: event.message,
                         details: event.details,
@@ -93,44 +94,44 @@ export const handler = awslambda.streamifyResponse(
             // Stream progress updates
             responseStream.write(JSON.stringify({ 
                 type: "workflow_complete", 
-                request_id,
+                requestId: requestId,
                 message: "Workflow completed successfully",
                 summary: {
                     status: finalState.status,
-                    strategies_executed: finalState.strategies.length,
-                    entities_found: finalState.entities_found.length,
-                    predicates_found: finalState.predicates_found.length,
-                    communities_identified: finalState.communities_identified.length,
-                    total_results: finalState.total_results_count,
-                    execution_time: finalState.execution_time_seconds
+                    strategiesExecuted: finalState.strategies.length,
+                    entitiesFound: finalState.entitiesFound.length,
+                    predicatesFound: finalState.predicatesFound.length,
+                    communitiesIdentified: finalState.communitiesIdentified.length,
+                    totalResults: finalState.totalResultsCount,
+                    executionTime: finalState.executionTimeSeconds
                 }
             }) + pad + "\n");
 
             // Send final answer
             responseStream.write(JSON.stringify({ 
                 type: "response", 
-                request_id, 
+                requestId: requestId, 
                 data: {
-                    answer: finalState.final_answer,
-                    synthesis_quality: finalState.synthesis_quality,
+                    answer: finalState.finalAnswer,
+                    synthesisQuality: finalState.synthesisQuality,
                     metadata: {
-                        entities_found: finalState.entities_found,
-                        predicates_found: finalState.predicates_found,
-                        communities_identified: finalState.communities_identified,
+                        entitiesFound: finalState.entitiesFound,
+                        predicatesFound: finalState.predicatesFound,
+                        communitiesIdentified: finalState.communitiesIdentified,
                         strategies: finalState.strategies.map(s => ({ name: s.name, approach: s.approach })),
-                        resolution_method: finalState.resolution_method,
-                        files_read: finalState.files_read,
-                        results_analyzed: finalState.results_analyzed,
-                        execution_time_seconds: finalState.execution_time_seconds
+                        resolutionMethod: finalState.resolutionMethod,
+                        filesRead: finalState.filesRead,
+                        resultsAnalyzed: finalState.resultsAnalyzed,
+                        executionTimeSeconds: finalState.executionTimeSeconds
                     },
-                    full_state: finalState
+                    fullState: finalState
                 }
             }) + "\n");
 
         } catch (error) {
             responseStream.write(JSON.stringify({ 
                 type: "error", 
-                request_id, 
+                requestId: requestId, 
                 message: String(error),
                 stack: error instanceof Error ? error.stack : undefined
             }) + "\n");

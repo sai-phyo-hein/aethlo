@@ -8,11 +8,11 @@ export interface Strategy {
     name: string;
     description: string;
     approach: string;
-    canonical_ids: {
+    canonicalIds: {
         entities: string[];
         predicates: string[];
     };
-    community_ids: string[];
+    communityIds: string[];
     parameters: {
         limit?: number;
         depth?: number;
@@ -32,132 +32,136 @@ export interface Strategy {
  */
 export interface MultiAgentState {
     // ===== User Input =====
-    user_query: string; // Original user question
-    llm_provider: string; // LLM provider (e.g., "openai")
-    llm_model_orchestrator: string; // Model for orchestrator
-    llm_model_worker: string; // Model for workers
-    llm_model_synthesizer: string; // Model for synthesizer
+    userQuery: string; // Original user question
+    requestId?: string; // Request ID for file isolation (used for /tmp/{requestId}/ paths)
+    llmProvider: string; // LLM provider (e.g., "openai")
+    llmModelOrchestrator: string; // Model for orchestrator
+    llmModelWorker: string; // Model for workers
+    llmModelSynthesizer: string; // Model for synthesizer
     
     // ===== Qdrant Configuration =====
-    qdrant_url?: string;
-    qdrant_api_key?: string;
+    qdrantUrl?: string;
+    qdrantApiKey?: string;
     
     // ===== Neo4j Configuration =====
-    neo4j_uri?: string;
-    neo4j_user?: string;
-    neo4j_password?: string;
+    neo4jUri?: string;
+    neo4jUser?: string;
+    neo4jPassword?: string;
     
     // ===== Orchestrator Outputs =====
-    entities_found: string[]; // List of canonical entity IDs
-    predicates_found: string[]; // List of canonical predicate IDs
-    communities_identified: string[]; // List of community IDs
+    entitiesFound: string[]; // List of canonical entity IDs
+    predicatesFound: string[]; // List of canonical predicate IDs
+    communitiesIdentified: string[]; // List of community IDs
     strategies: Strategy[]; // List of query strategies (max 5)
-    orchestrator_raw_output: string; // Raw output from orchestrator
-    resolution_method: string; // How entities/predicates were resolved: "matched", "partial_match", "label_group_expansion", "fallback_top_connected"
+    orchestratorRawOutput: string; // Raw output from orchestrator
+    resolutionMethod: string; // How entities/predicates were resolved: "matched", "partial_match", "label_group_expansion", "fallback_top_connected"
     
     // ===== Worker Outputs =====
-    worker_results: Array<Record<string, any>>; // Results from each worker
-    markdown_files: string[]; // Paths to created markdown files
-    total_results_count: number; // Total number of query results across all workers
-    failed_strategies: string[]; // Names of strategies that failed
+    workerResults: Array<Record<string, any>>; // Results from each worker
+    markdownFiles: string[]; // Paths to created markdown files
+    totalResultsCount: number; // Total number of query results across all workers
+    failedStrategies: string[]; // Names of strategies that failed
     
     // ===== Synthesizer Outputs =====
-    final_answer: string; // Synthesized final answer
-    synthesis_quality: string; // Quality assessment (high/medium/basic/poor)
-    files_read: number; // Number of markdown files read
-    results_analyzed: number; // Number of individual results analyzed
+    finalAnswer: string; // Synthesized final answer
+    synthesisQuality: string; // Quality assessment (high/medium/basic/poor)
+    filesRead: number; // Number of markdown files read
+    resultsAnalyzed: number; // Number of individual results analyzed
     
     // ===== Status Tracking =====
-    current_step: string; // Current workflow step
+    currentStep: string; // Current workflow step
     status: "running" | "success" | "error"; // Overall status
     error?: string; // Error message if status is error
-    started_at: string; // ISO timestamp when workflow started
-    completed_at?: string; // ISO timestamp when workflow completed
+    startedAt: string; // ISO timestamp when workflow started
+    completedAt?: string; // ISO timestamp when workflow completed
     
     // ===== Metadata =====
-    workflow_version: string; // Version of the workflow
-    execution_time_seconds?: number; // Total execution time
+    workflowVersion: string; // Version of the workflow
+    executionTimeSeconds?: number; // Total execution time
 }
 
 export interface OrchestratorResult {
-    query_type?: string;
-    entities_found: string[];
-    predicates_found: string[];
-    communities_identified: string[];
+    queryType?: string;
+    entitiesFound: string[];
+    predicatesFound: string[];
+    communitiesIdentified: string[];
     strategies: Strategy[];
-    resolution_method?: string;
-    raw_output?: string;
-    user_query?: string;
+    resolutionMethod?: string;
+    rawOutput?: string;
+    userQuery?: string;
 }
 
 /**
  * Create initial state for the workflow.
  * 
- * @param user_query - The user's question
- * @param llm_provider - LLM provider to use (default: "openai")
- * @param llm_model_orchestrator - Model for orchestrator agent (default: "gpt-4")
- * @param llm_model_worker - Model for worker agents (default: "gpt-4")
- * @param llm_model_synthesizer - Model for synthesizer agent (default: "gpt-4")
- * @param qdrant_url - Qdrant server URL
- * @param qdrant_api_key - Qdrant API key
- * @param neo4j_uri - Neo4j server URI
- * @param neo4j_user - Neo4j username
- * @param neo4j_password - Neo4j password
+ * @param userQuery - The user's question
+ * @param requestId - Request ID for file isolation
+ * @param llmProvider - LLM provider to use (default: "openai")
+ * @param llmModelOrchestrator - Model for orchestrator agent (default: "gpt-4")
+ * @param llmModelWorker - Model for workers agents (default: "gpt-4")
+ * @param llmModelSynthesizer - Model for synthesizer agent (default: "gpt-4")
+ * @param qdrantUrl - Qdrant server URL
+ * @param qdrantApiKey - Qdrant API key
+ * @param neo4jUri - Neo4j server URI
+ * @param neo4jUser - Neo4j username
+ * @param neo4jPassword - Neo4j password
  * @returns Initial state dictionary
  */
 export function createInitialState(params: {
-    user_query: string;
-    llm_provider?: string;
-    llm_model_orchestrator?: string;
-    llm_model_worker?: string;
-    llm_model_synthesizer?: string;
-    qdrant_url?: string;
-    qdrant_api_key?: string;
-    neo4j_uri?: string;
-    neo4j_user?: string;
-    neo4j_password?: string;
+    userQuery: string;
+    requestId?: string;
+    llmProvider?: string;
+    llmModelOrchestrator?: string;
+    llmModelWorker?: string;
+    llmModelSynthesizer?: string;
+    qdrantUrl?: string;
+    qdrantApiKey?: string;
+    neo4jUri?: string;
+    neo4jUser?: string;
+    neo4jPassword?: string;
 }): MultiAgentState {
     return {
         // User input
-        user_query: params.user_query,
-        llm_provider: params.llm_provider || "openai",
-        llm_model_orchestrator: params.llm_model_orchestrator || "gpt-4",
-        llm_model_worker: params.llm_model_worker || "gpt-4",
-        llm_model_synthesizer: params.llm_model_synthesizer || "gpt-4",
+        userQuery: params.userQuery,
+        requestId: params.requestId,
+        llmProvider: params.llmProvider || "openai",
+        llmModelOrchestrator: params.llmModelOrchestrator || "gpt-4",
+        llmModelWorker: params.llmModelWorker || "gpt-4",
+        llmModelSynthesizer: params.llmModelSynthesizer || "gpt-4",
         
         // Configuration
-        qdrant_url: params.qdrant_url,
-        qdrant_api_key: params.qdrant_api_key,
-        neo4j_uri: params.neo4j_uri,
-        neo4j_user: params.neo4j_user,
-        neo4j_password: params.neo4j_password,
+        qdrantUrl: params.qdrantUrl,
+        qdrantApiKey: params.qdrantApiKey,
+        neo4jUri: params.neo4jUri,
+        neo4jUser: params.neo4jUser,
+        neo4jPassword: params.neo4jPassword,
         
         // Initialize outputs
-        entities_found: [],
-        predicates_found: [],
-        communities_identified: [],
+        entitiesFound: [],
+        predicatesFound: [],
+        communitiesIdentified: [],
         strategies: [],
-        orchestrator_raw_output: "",
-        resolution_method: "",
-        worker_results: [],
-        markdown_files: [],
-        total_results_count: 0,
-        failed_strategies: [],
-        final_answer: "",
-        synthesis_quality: "",
-        files_read: 0,
-        results_analyzed: 0,
+        orchestratorRawOutput: "",
+        resolutionMethod: "",
+        workerResults: [],
+        markdownFiles: [],
+        totalResultsCount: 0,
+        failedStrategies: [],
+        finalAnswer: "",
+        synthesisQuality: "",
+        filesRead: 0,
+        resultsAnalyzed: 0,
         
         // Status
-        current_step: "initializing",
+        currentStep: "initializing",
         status: "running",
         error: undefined,
-        started_at: new Date().toISOString(),
-        completed_at: undefined,
+        startedAt: new Date().toISOString(),
+        completedAt: undefined,
         
         // Metadata
-        workflow_version: "1.0.0",
-        execution_time_seconds: undefined,
+        workflowVersion: "1.0.0",
+        executionTimeSeconds: undefined,
     };
 }
 
@@ -165,22 +169,22 @@ export function createInitialState(params: {
  * Update state with orchestrator results.
  * 
  * @param state - Current state
- * @param orchestrator_output - Output from orchestrator agent
+ * @param orchestratorOutput - Output from orchestrator agent
  * @returns Updated state
  */
 export function updateStateFromOrchestrator(
     state: MultiAgentState,
-    orchestrator_output: OrchestratorResult
+    orchestratorOutput: OrchestratorResult
 ): MultiAgentState {
     return {
         ...state,
-        entities_found: orchestrator_output.entities_found || [],
-        predicates_found: orchestrator_output.predicates_found || [],
-        communities_identified: orchestrator_output.communities_identified || [],
-        strategies: orchestrator_output.strategies || [],
-        orchestrator_raw_output: orchestrator_output.raw_output || "",
-        resolution_method: orchestrator_output.resolution_method || "unknown",
-        current_step: "orchestrator_complete",
+        entitiesFound: orchestratorOutput.entitiesFound || [],
+        predicatesFound: orchestratorOutput.predicatesFound || [],
+        communitiesIdentified: orchestratorOutput.communitiesIdentified || [],
+        strategies: orchestratorOutput.strategies || [],
+        orchestratorRawOutput: orchestratorOutput.rawOutput || "",
+        resolutionMethod: orchestratorOutput.resolutionMethod || "unknown",
+        currentStep: "orchestrator_complete",
     };
 }
 
@@ -188,35 +192,35 @@ export function updateStateFromOrchestrator(
  * Update state with a worker's results.
  * 
  * @param state - Current state
- * @param worker_output - Output from a worker agent
+ * @param workerOutput - Output from a worker agent
  * @returns Updated state
  */
 export function updateStateFromWorker(
     state: MultiAgentState,
-    worker_output: Record<string, any>
+    workerOutput: Record<string, any>
 ): MultiAgentState {
     // Append worker result
-    const worker_results = [...state.worker_results, worker_output];
+    const workerResults = [...state.workerResults, workerOutput];
     
     // Track markdown files
-    const markdown_files = worker_output.markdown_file
-        ? [...state.markdown_files, worker_output.markdown_file]
-        : state.markdown_files;
+    const markdownFiles = workerOutput.markdownFile
+        ? [...state.markdownFiles, workerOutput.markdownFile]
+        : state.markdownFiles;
     
     // Track results count
-    const total_results_count = state.total_results_count + (worker_output.results_count || 0);
+    const totalResultsCount = state.totalResultsCount + (workerOutput.resultsCount || 0);
     
     // Track failures
-    const failed_strategies = worker_output.status !== "success"
-        ? [...state.failed_strategies, worker_output.strategy_name || "unknown"]
-        : state.failed_strategies;
+    const failedStrategies = workerOutput.status !== "success"
+        ? [...state.failedStrategies, workerOutput.strategyName || "unknown"]
+        : state.failedStrategies;
     
     return {
         ...state,
-        worker_results,
-        markdown_files,
-        total_results_count,
-        failed_strategies,
+        workerResults,
+        markdownFiles,
+        totalResultsCount,
+        failedStrategies,
     };
 }
 
@@ -224,32 +228,32 @@ export function updateStateFromWorker(
  * Update state with synthesizer results.
  * 
  * @param state - Current state
- * @param synthesizer_output - Output from synthesizer agent
+ * @param synthesizerOutput - Output from synthesizer agent
  * @returns Updated state
  */
 export function updateStateFromSynthesizer(
     state: MultiAgentState,
-    synthesizer_output: Record<string, any>
+    synthesizerOutput: Record<string, any>
 ): MultiAgentState {
-    const completed_at = new Date().toISOString();
+    const completedAt = new Date().toISOString();
     
     // Calculate execution time
-    let execution_time_seconds: number | undefined = undefined;
-    if (state.started_at && completed_at) {
-        const start = new Date(state.started_at);
-        const end = new Date(completed_at);
-        execution_time_seconds = (end.getTime() - start.getTime()) / 1000;
+    let executionTimeSeconds: number | undefined = undefined;
+    if (state.startedAt && completedAt) {
+        const start = new Date(state.startedAt);
+        const end = new Date(completedAt);
+        executionTimeSeconds = (end.getTime() - start.getTime()) / 1000;
     }
     
     return {
         ...state,
-        final_answer: synthesizer_output.answer || "",
-        synthesis_quality: synthesizer_output.synthesis_quality || "unknown",
-        files_read: synthesizer_output.files_read || 0,
-        results_analyzed: synthesizer_output.results_analyzed || 0,
-        current_step: "complete",
+        finalAnswer: synthesizerOutput.answer || "",
+        synthesisQuality: synthesizerOutput.synthesisQuality || "unknown",
+        filesRead: synthesizerOutput.filesRead || 0,
+        resultsAnalyzed: synthesizerOutput.resultsAnalyzed || 0,
+        currentStep: "complete",
         status: "success",
-        completed_at,
-        execution_time_seconds,
+        completedAt,
+        executionTimeSeconds,
     };
 }

@@ -63,7 +63,7 @@ export const ChatInterface = () => {
       await callLambdaChatHandler(
         {
           message: content,
-          request_id: assistantMessageId,
+          requestId: assistantMessageId,
         },
         (chunk) => {
           

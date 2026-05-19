@@ -1,0 +1,20 @@
+{
+  "collection_name": "ci_entity_registry",
+  "description": "Entity registry for subject and object entities",
+  "triple_role": "entity",
+  "vector_name": "entity",
+  "vector_name_en": "entity_en",
+  "vector_name_th": "entity_th",
+  "sparse_vector_name": "entity_vector",
+  "vector_config": {
+    "datatype": "float32",
+    "distance": "Cosine",
+    "hnsw_config": {
+      "ef_construct": 256,
+      "m": 24,
+      "payload_m": 24
+    },
+    "on_disk": false,
+    "size": 1536
+  }
+}

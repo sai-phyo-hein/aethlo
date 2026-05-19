@@ -8,7 +8,7 @@
 import { getReasoningLLM } from "../utils/model-setup";
 import { ChatOpenAI } from "@langchain/openai";
 import { createAgent } from "langchain";
-import { HumanMessage, AIMessage, ToolMessage, BaseMessage } from "@langchain/core/messages";
+import { HumanMessage, AIMessage, ToolMessage, BaseMessage, SystemMessage } from "@langchain/core/messages";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -19,10 +19,9 @@ import {
   getLabelsByGroup,
   getEntitiesByLabels,
   getAllCommunityIds,
-} from "./tools/qdrant_tools";
+} from "./tools/qdrant-tools";
+import { getCommunitiesFromRelationshipsTool, getTopConnectedNodesTool } from "./tools/neo4j-tools";
 
-// TODO: Import neo4j tools when ready:
-// import { getTopConnectedNodesTool, getCommunitiesFromRelationshipsTool } from "./tools/neo4j_tools";
 
 const ORCHESTRATOR_SYSTEM_PROMPT = `You are an Orchestrator Agent for a knowledge graph reasoning system.
 
@@ -117,6 +116,25 @@ If get_canonical_entities and get_canonical_predicates return no matches:
 - Maximum 5 strategies - prioritize the most promising approaches
 - Each strategy should be distinct and offer a different perspective
 
+## Output Format
+
+For each user query, follow these steps:
+
+1. **Detect if this is a broad community query**: Check if the query is asking for general/comprehensive information about a community (e.g., "What can we know about หมู่ 1?", "Tell me about Moo 1") vs a specific question.
+
+2. **Get community IDs if community-based**: If the question mentions a specific village or moo/หมู่, call \`get_community_ids_from_relationships()\` to see available communities, then match the query to the correct community_id.
+
+3. **For BROAD community queries, create 3 parallel strategies**:
+   a. Entity-based: Find entities matching the community name and query their connections
+   b. Label-based: Get entities from relevant label groups (Community, Person, Activity, etc.)
+   c. Community-exploration: Query ALL relationships filtered by the community_id (approach: "community_exploration")
+
+4. **For specific community queries**: Use regular entity/predicate-based strategies with community_id filter
+
+5. **For non-community queries**: Use the tools to find canonical entities and predicates, then plan diverse strategies
+
+**IMPORTANT**: Return ONLY valid JSON with actual data from tool results, not template placeholders.
+
 Output your final plan as a structured JSON object with a "strategies" list.`;
 
 interface StrategyParameters {
@@ -134,22 +152,22 @@ interface Strategy {
   name: string;
   description: string;
   approach: string;
-  canonical_ids: CanonicalIds;
-  community_ids: string[];
+  canonicalIds: CanonicalIds;
+  communityIds: string[];
   parameters: StrategyParameters;
 }
 
 interface OrchestratorPlan {
-  query_type?: string;
-  entities_found: string[];
-  predicates_found: string[];
-  communities_identified: string[];
+  queryType?: string;
+  entitiesFound: string[];
+  predicatesFound: string[];
+  communitiesIdentified: string[];
   strategies: Strategy[];
-  resolution_method?: string;
-  raw_output?: string;
-  user_query?: string;
-  label_groups_used?: string[];
-  labels_selected?: string[];
+  resolutionMethod?: string;
+  rawOutput?: string;
+  userQuery?: string;
+  labelGroupsUsed?: string[];
+  labelsSelected?: string[];
 }
 
 interface IntermediateStep {
@@ -180,7 +198,18 @@ export class OrchestratorAgent {
    */
   async initialize(): Promise<void> {
     try {
+      console.log("[Orchestrator Init] Starting initialization...");
+      console.log("[Orchestrator Init] Provider:", this.llmProvider);
+      console.log("[Orchestrator Init] Model:", this.llmModel);
+      console.log("[Orchestrator Init] Temperature:", this.temperature);
+      
       this.llm = await getReasoningLLM(this.llmProvider, this.llmModel, this.temperature);
+      
+      // Log LLM configuration details
+      console.log("[Orchestrator Init] LLM initialized successfully");
+      console.log("[Orchestrator Init] LLM baseURL:", (this.llm as any).client?.baseURL || (this.llm as any).clientConfig?.baseURL || "unknown");
+      console.log("[Orchestrator Init] LLM model name:", (this.llm as any).modelName || this.llmModel);
+      console.log("[Orchestrator Init] API key source: AWS Secrets Manager");
 
       // Setup tools
       this.tools = [
@@ -190,18 +219,41 @@ export class OrchestratorAgent {
         getLabelsByGroup,
         getEntitiesByLabels,
         getAllCommunityIds,
-        // TODO: Add neo4j tools when ready:
-        // getTopConnectedNodesTool,
-        // getCommunitiesFromRelationshipsTool,
+        getTopConnectedNodesTool,
+        getCommunitiesFromRelationshipsTool,
       ];
+      
+      console.log("[Orchestrator Init] Tools configured:", this.tools.length, "tools");
+      
+      // Log tool names and schemas for debugging
+      console.log("[Orchestrator Init] Tool names:", this.tools.map(t => t.name || t.func?.name || "unknown").join(", "));
+      
+      // Check if tools have proper structure
+      for (const tool of this.tools) {
+        if (!tool.name) {
+          console.warn("[Orchestrator Init] Warning: Tool missing name:", tool);
+        }
+        if (tool.schema) {
+          const schemaSize = JSON.stringify(tool.schema).length;
+          console.log(`[Orchestrator Init] Tool "${tool.name}" schema size: ${schemaSize} bytes`);
+        }
+      }
 
-      // Create agent using langgraph
+      // Create agent using LangChain's createAgent (runs on LangGraph)
+      console.log("[Orchestrator Init] Creating agent...");
+      console.log("[Orchestrator Init] System prompt will be added to messages");
+      console.log("[Orchestrator Init] System prompt length:", ORCHESTRATOR_SYSTEM_PROMPT.length, "characters");
+      
       this.agent = createAgent({
         model: this.llm,
         tools: this.tools,
+        systemPrompt: ORCHESTRATOR_SYSTEM_PROMPT,
       });
+      
+      console.log("[Orchestrator Init] Agent created successfully");
     } catch (error) {
-      console.error("Failed to initialize OrchestratorAgent:", error);
+      console.error("[Orchestrator Init] Failed to initialize OrchestratorAgent:", error);
+      console.error("[Orchestrator Init] Error details:", JSON.stringify(error, null, 2));
       throw error;
     }
   }
@@ -217,57 +269,27 @@ export class OrchestratorAgent {
       await this.initialize();
     }
 
-    // Add explicit instructions for output format
-    const enhancedQuery = `${ORCHESTRATOR_SYSTEM_PROMPT}
-
-User Question: ${userQuery}
-
-Please:
-1. **Detect if this is a broad community query**: Check if the query is asking for general/comprehensive information 
-   about a community (e.g., "What can we know about หมู่ 1?", "Tell me about Moo 1") vs a specific question.
-   
-2. **Get community IDs if community-based**: If the question mentions a specific village or moo/หมู่, 
-   call \`get_community_ids_from_relationships()\` to see available communities, then match the query 
-   to the correct community_id.
-   
-3. **For BROAD community queries, create 3 parallel strategies**:
-   a. Entity-based: Find entities matching the community name and query their connections
-   b. Label-based: Get entities from relevant label groups (Community, Person, Activity, etc.)
-   c. Community-exploration: Query ALL relationships filtered by the community_id (approach: "community_exploration")
-   
-4. **For specific community queries**: Use regular entity/predicate-based strategies with community_id filter
-
-5. **For non-community queries**: Use the tools to find canonical entities and predicates, then plan diverse strategies
-
-**IMPORTANT**: Return ONLY valid JSON with actual data from tool results, not template placeholders.
-
-Output your final plan in this JSON format:
-{
-  "query_type": "broad_community" | "specific_community" | "general",
-  "entities_found": ["uuid-1", "uuid-2"],
-  "predicates_found": ["uuid-3"],
-  "communities_identified": ["community_id_1"],
-  "strategies": [
-    {
-      "name": "entity_direct_query",
-      "description": "Query direct connections of Community entities",
-      "approach": "direct",
-      "canonical_ids": {
-        "entities": ["uuid-1", "uuid-2"],
-        "predicates": []
-      },
-      "community_ids": ["community_id_1"],
-      "parameters": {"limit": 50}
-    }
-  ]
-}
-
-Replace the example UUIDs above with actual canonical_ids from your tool calls. Do NOT use placeholder text like "[...list...]" - use real values.`;
-
     try {
-      // Execute agent
-      const messages: BaseMessage[] = [new HumanMessage({ content: enhancedQuery })];
+      console.log("[Orchestrator] Starting analyzeAndPlan for query:", userQuery.substring(0, 100));
+      console.log("[Orchestrator] Using provider:", this.llmProvider);
+      console.log("[Orchestrator] Using model:", this.llmModel);
+      console.log("[Orchestrator] Agent ready:", !!this.agent);
+      console.log("[Orchestrator] LLM ready:", !!this.llm);
+      console.log("[Orchestrator] Tools count:", this.tools.length);
+      
+      // Execute agent with system prompt + user query
+      const messages: BaseMessage[] = [
+        // new SystemMessage({ content: ORCHESTRATOR_SYSTEM_PROMPT }),
+        new HumanMessage({ content: userQuery })
+      ];
+      console.log("[Orchestrator] Message prepared, length:", JSON.stringify(messages).length, "bytes");
+      console.log("[Orchestrator] Invoking agent...");
+      
+      const startTime = Date.now();
       const result = await this.agent.invoke({ messages });
+      const duration = Date.now() - startTime;
+      
+      console.log("[Orchestrator] Agent invocation completed in", duration, "ms");
 
       // Extract output from messages
       let output = "";
@@ -354,9 +376,9 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
       if (jsonMatch) {
         try {
           plan = JSON.parse(jsonMatch[1]);
-          if (plan) plan.resolution_method = "matched";
+          if (plan) plan.resolutionMethod = "matched";
           console.log(
-            `[Orchestrator Debug] JSON parsed from \`\`\`json fence — resolution_method=matched`
+            `[Orchestrator Debug] JSON parsed from \`\`\`json fence — resolutionMethod=matched`
           );
         } catch (e) {
           console.log(
@@ -371,9 +393,9 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
         if (jsonMatch) {
           try {
             plan = JSON.parse(jsonMatch[1]);
-            if (plan) plan.resolution_method = "matched";
+            if (plan) plan.resolutionMethod = "matched";
             console.log(
-              `[Orchestrator Debug] JSON parsed from \`\`\` fence — resolution_method=matched`
+              `[Orchestrator Debug] JSON parsed from \`\`\` fence — resolutionMethod=matched`
             );
           } catch (e) {
             console.log(
@@ -405,9 +427,9 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
             const jsonStr = output.substring(startIdx, endIdx);
             try {
               plan = JSON.parse(jsonStr);
-              if (plan) plan.resolution_method = "matched";
+              if (plan) plan.resolutionMethod = "matched";
               console.log(
-                `[Orchestrator Debug] JSON parsed from bare object — resolution_method=matched`
+                `[Orchestrator Debug] JSON parsed from bare object — resolutionMethod=matched`
               );
             } catch (e) {
               console.log(
@@ -422,6 +444,11 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
             }
           }
         }
+      }
+
+      // Normalize snake_case to camelCase if plan was parsed
+      if (plan) {
+        plan = this.normalizePlanKeys(plan);
       }
 
       // Fallback to alternative strategies if JSON parsing failed
@@ -462,7 +489,7 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
           labelExpansionPlan.strategies.length > 0
         ) {
           plan = labelExpansionPlan;
-          plan.resolution_method = "label_group_expansion";
+          plan.resolutionMethod = "label_group_expansion";
           console.log(
             `[Orchestrator Debug] Label group expansion successful — found ${plan.strategies.length} strategies`
           );
@@ -473,7 +500,7 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
           const fallback = await this.createConnectivityFallbackPlan();
           if (plan) {
             plan.strategies = fallback.strategies;
-            plan.resolution_method = plan.resolution_method || "fallback_top_connected";
+            plan.resolutionMethod = plan.resolutionMethod || "fallback_top_connected";
           } else {
             plan = fallback;
           }
@@ -484,14 +511,55 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
       plan.strategies = plan.strategies.slice(0, 5);
 
       // Add metadata
-      plan.raw_output = output;
-      plan.user_query = userQuery;
+      plan.rawOutput = output;
+      plan.userQuery = userQuery;
 
       return plan;
     } catch (error) {
-      console.error("Error in analyzeAndPlan:", error);
+      console.error("[Orchestrator] Error in analyzeAndPlan:", error);
+      console.error("[Orchestrator] Error type:", error?.constructor?.name);
+      console.error("[Orchestrator] Error message:", (error as any)?.message);
+      console.error("[Orchestrator] Error status:", (error as any)?.status);
+      console.error("[Orchestrator] Error code:", (error as any)?.code);
+      console.error("[Orchestrator] Provider:", this.llmProvider);
+      console.error("[Orchestrator] Model:", this.llmModel);
+      
+      // Check if this is a 500 error from OpenRouter
+      if ((error as any)?.status === 500 && this.llmProvider === "openrouter") {
+        console.error("[Orchestrator] OpenRouter 500 Error Diagnostics:");
+        console.error("  - This may indicate OpenRouter backend timeout or overload");
+        console.error("  - Model:", this.llmModel);
+        console.error("  - System prompt length:", ORCHESTRATOR_SYSTEM_PROMPT.length, "chars");
+        console.error("  - Number of tools:", this.tools.length);
+        console.error("  - Suggestions:");
+        console.error("    1. Try a different model (e.g., 'anthropic/claude-3-haiku')");
+        console.error("    2. Reduce number of tools or simplify system prompt");
+        console.error("    3. Check OpenRouter status page for service issues");
+        console.error("    4. Verify model supports function calling");
+      }
+      
+      console.error("[Orchestrator] Full error:", JSON.stringify(error, Object.getOwnPropertyNames(error), 2));
       throw error;
     }
+  }
+
+  /**
+   * Normalize JSON keys from snake_case to camelCase.
+   * The LLM returns snake_case but our TypeScript interfaces expect camelCase.
+   */
+  private normalizePlanKeys(plan: any): OrchestratorPlan {
+    return {
+      queryType: plan.query_type || plan.queryType,
+      entitiesFound: plan.entities_found || plan.entitiesFound || [],
+      predicatesFound: plan.predicates_found || plan.predicatesFound || [],
+      communitiesIdentified: plan.communities_identified || plan.communitiesIdentified || [],
+      strategies: plan.strategies || [],
+      resolutionMethod: plan.resolution_method || plan.resolutionMethod,
+      rawOutput: plan.raw_output || plan.rawOutput,
+      userQuery: plan.user_query || plan.userQuery,
+      labelGroupsUsed: plan.label_groups_used || plan.labelGroupsUsed,
+      labelsSelected: plan.labels_selected || plan.labelsSelected,
+    };
   }
 
   /**
@@ -512,11 +580,11 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
         description:
           "Direct triples and connections from the identified entities",
         approach: "direct",
-        canonical_ids: {
+        canonicalIds: {
           entities: entityIds,
           predicates: [],
         },
-        community_ids: communityIds,
+        communityIds: communityIds,
         parameters: { limit: 50 },
       });
     }
@@ -527,11 +595,11 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
         name: `${strategyPrefix}entity_expansion`,
         description: "Expand 1-hop neighborhood relationships from the entities",
         approach: "expansion",
-        canonical_ids: {
+        canonicalIds: {
           entities: entityIds,
           predicates: [],
         },
-        community_ids: communityIds,
+        communityIds: communityIds,
         parameters: { depth: 1, limit: 50 },
       });
     }
@@ -543,11 +611,11 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
         description:
           "Find all connections using the identified relationship types",
         approach: "direct",
-        canonical_ids: {
+        canonicalIds: {
           entities: entityIds,
           predicates: predicateIds,
         },
-        community_ids: communityIds,
+        communityIds: communityIds,
         parameters: { limit: 50 },
       });
     }
@@ -558,11 +626,11 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
         name: `${strategyPrefix}entity_paths`,
         description: "Find paths connecting the identified entities",
         approach: "path",
-        canonical_ids: {
+        canonicalIds: {
           entities: entityIds,
           predicates: [],
         },
-        community_ids: communityIds,
+        communityIds: communityIds,
         parameters: { depth: 3, limit: 20 },
       });
     }
@@ -573,11 +641,11 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
         name: `${strategyPrefix}deep_expansion`,
         description: "Explore 2-hop relationships to find broader context",
         approach: "expansion",
-        canonical_ids: {
+        canonicalIds: {
           entities: entityIds,
           predicates: [],
         },
-        community_ids: communityIds,
+        communityIds: communityIds,
         parameters: { depth: 2, limit: 30 },
       });
     }
@@ -594,22 +662,22 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
    * NOTE: This method is available for future use when implementing broad community query handling.
    * It matches the Python implementation structure.
    */
-  private buildCommunityExplorationStrategy(
-    communityIds: string[],
-    strategyPrefix: string = ""
-  ): Strategy {
-    return {
-      name: `${strategyPrefix}community_exploration`,
-      description: `Explore all relationships and entities within the community`,
-      approach: "community_exploration",
-      canonical_ids: {
-        entities: [],
-        predicates: [],
-      },
-      community_ids: communityIds,
-      parameters: { limit: 100 },
-    };
-  }
+  // private buildCommunityExplorationStrategy(
+  //   communityIds: string[],
+  //   strategyPrefix: string = ""
+  // ): Strategy {
+  //   return {
+  //     name: `${strategyPrefix}community_exploration`,
+  //     description: `Explore all relationships and entities within the community`,
+  //     approach: "community_exploration",
+  //     canonicalIds: {
+  //       entities: [],
+  //       predicates: [],
+  //     },
+  //     communityIds: communityIds,
+  //     parameters: { limit: 100 },
+  //   };
+  // }
 
   /**
    * Try to find entities via label group expansion.
@@ -702,7 +770,9 @@ If multiple groups are relevant, list up to 3 in order of relevance. Use exact g
       const allLabels: any[] = [];
       for (const group of relevantGroups.slice(0, 3)) {
         try {
-          const labels = await getLabelsByGroup(group, 50);
+          const labelsResult = await getLabelsByGroup.invoke({ label_group: group, limit: 50 });
+          const labelsJson = typeof labelsResult === 'string' ? labelsResult : (labelsResult as any).content;
+          const labels = JSON.parse(labelsJson);
           allLabels.push(...labels);
           console.log(
             `[Label Expansion] Found ${labels.length} labels in group '${group}'`
@@ -748,6 +818,7 @@ Respond with ONLY a JSON object in this format:
 Select up to 5 most relevant labels. Use exact label names from the list above.`;
 
       const selectionMessages = [new HumanMessage({ content: selectionPrompt })];
+      // Note: These are simple JSON extraction calls, no system prompt needed
       const selectionResponse = await this.llm!.invoke(selectionMessages);
 
       // Parse label selection
@@ -779,7 +850,8 @@ Select up to 5 most relevant labels. Use exact label names from the list above.`
       );
 
       // Step 4: Query entities with those labels
-      const entitiesJson = await getEntitiesByLabels(selectedLabels.join(", "), 50);
+      const entitiesResult = await getEntitiesByLabels.invoke({ label_names: selectedLabels.join(", "), limit: 50 });
+      const entitiesJson = typeof entitiesResult === 'string' ? entitiesResult : (entitiesResult as any).content;
       const entities = JSON.parse(entitiesJson);
 
       if (!entities || entities.length === 0) {
@@ -810,12 +882,12 @@ Select up to 5 most relevant labels. Use exact label names from the list above.`
       );
 
       return {
-        entities_found: entityIds,
-        predicates_found: [],
-        communities_identified: [],
-        label_groups_used: relevantGroups,
-        labels_selected: selectedLabels,
-        resolution_method: "label_group_expansion",
+        entitiesFound: entityIds,
+        predicatesFound: [],
+        communitiesIdentified: [],
+        labelGroupsUsed: relevantGroups,
+        labelsSelected: selectedLabels,
+        resolutionMethod: "label_group_expansion",
         strategies,
       };
     } catch (error) {
@@ -828,20 +900,15 @@ Select up to 5 most relevant labels. Use exact label names from the list above.`
 
   /**
    * Build a fallback plan seeded by the top 20 most connected nodes.
-   * 
-   * TODO: Implement Neo4j connectivity query when neo4j_tools are ready.
    */
   private async createConnectivityFallbackPlan(): Promise<OrchestratorPlan> {
     try {
-      // TODO: Query Neo4j for the top 20 most connected nodes
-      // const topNodesJson = await getTopConnectedNodesTool.invoke({});
-      // const topNodes = JSON.parse(topNodesJson);
-      // const topIds = (topNodes as any[])
-      //   .filter((node: any) => node.canonical_id)
-      //   .map((node: any) => node.canonical_id);
-      
-      // For now, return empty fallback until neo4j_tools are implemented
-      const topIds: string[] = [];
+      // Query Neo4j for the top 20 most connected nodes
+      const topNodesJson = await getTopConnectedNodesTool.invoke({});
+      const topNodes = JSON.parse(topNodesJson);
+      const topIds = (topNodes as any[])
+        .filter((node: any) => node.canonical_id)
+        .map((node: any) => node.canonical_id);
 
       console.log(`[Connectivity Fallback] Found ${topIds.length} top-connected nodes`);
 
@@ -853,19 +920,19 @@ Select up to 5 most relevant labels. Use exact label names from the list above.`
       );
 
       return {
-        entities_found: topIds,
-        predicates_found: [],
-        communities_identified: [],
-        resolution_method: "fallback_top_connected",
+        entitiesFound: topIds,
+        predicatesFound: [],
+        communitiesIdentified: [],
+        resolutionMethod: "fallback_top_connected",
         strategies,
       };
     } catch (error) {
       console.error(`Error creating connectivity fallback plan: ${error}`);
       return {
-        entities_found: [],
-        predicates_found: [],
-        communities_identified: [],
-        resolution_method: "fallback_error",
+        entitiesFound: [],
+        predicatesFound: [],
+        communitiesIdentified: [],
+        resolutionMethod: "fallback_error",
         strategies: [],
       };
     }
@@ -979,10 +1046,10 @@ Select up to 5 most relevant labels. Use exact label names from the list above.`
     );
 
     return {
-      entities_found: entityList,
-      predicates_found: predicateList,
-      communities_identified: communityList,
-      resolution_method: "partial_match",
+      entitiesFound: entityList,
+      predicatesFound: predicateList,
+      communitiesIdentified: communityList,
+      resolutionMethod: "partial_match",
       strategies,
     };
   }

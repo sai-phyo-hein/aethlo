@@ -19,9 +19,9 @@ export default $config({
       timeout: "3 minutes",
       environment: {
         REASONING_PROVIDER: "openrouter",
-        ORCHESTRATOR_MODEL: "openai/gpt-4o-mini",
-        WORKER_MODEL: "openai/gpt-4o-mini",
-        SYNTHESIZER_MODEL: "openai/gpt-4o-mini",
+        ORCHESTRATOR_MODEL: "anthropic/claude-3-haiku",
+        WORKER_MODEL: "anthropic/claude-3-haiku",
+        SYNTHESIZER_MODEL: "anthropic/claude-3-haiku",
         OPENAI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
       },
       permissions: [

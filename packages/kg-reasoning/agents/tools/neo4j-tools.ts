@@ -8,7 +8,8 @@
 import { tool } from "@langchain/core/tools";
 import neo4j, { Driver, Session } from "neo4j-driver";
 import { z } from "zod";
-import { MarkdownToolsManager } from "./markdown_tools";
+import { MarkdownToolsManager } from "./markdown-tools";
+import { fetchSecret } from "../../utils/model-setup";
 
 type QueryResult = { [key: string]: any };
 type QueryParams = { [key: string]: any };
@@ -17,10 +18,12 @@ type QueryParams = { [key: string]: any };
  * Manager for Neo4j tools with shared driver and utilities.
  */
 class Neo4jToolsManager {
-  private driver: Driver;
-  private neo4jUri: string;
-  private neo4jUser: string;
-  private neo4jPassword: string;
+  private driver: Driver | null = null;
+  private neo4jUri?: string;
+  private neo4jUser?: string;
+  private neo4jPassword?: string;
+  private initialized: boolean = false;
+  private initPromise: Promise<void> | null = null;
 
   /**
    * Initialize Neo4j tools manager.
@@ -34,27 +37,57 @@ class Neo4jToolsManager {
     neo4jUser?: string,
     neo4jPassword?: string
   ) {
-    this.neo4jUri =
-      neo4jUri ||
-      process.env.NEO4J_URI ||
-      "bolt://localhost:7687";
-    this.neo4jUser =
-      neo4jUser ||
-      process.env.NEO4J_USER ||
-      process.env.NEO4J_USERNAME ||
-      "neo4j";
-    this.neo4jPassword =
-      neo4jPassword || process.env.NEO4J_PASSWORD || "password";
+    this.neo4jUri = neo4jUri;
+    this.neo4jUser = neo4jUser;
+    this.neo4jPassword = neo4jPassword;
+    // Driver will be initialized lazily on first use
+  }
 
-    // Initialize driver
-    this.driver = neo4j.driver(this.neo4jUri, neo4j.auth.basic(this.neo4jUser, this.neo4jPassword));
+  /**
+   * Ensure Neo4j driver is initialized with credentials from Secrets Manager.
+   * This method is idempotent and can be called multiple times safely.
+   */
+  private async ensureInitialized(): Promise<void> {
+    if (this.initialized && this.driver) {
+      return;
+    }
+
+    // If initialization is in progress, wait for it
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+
+    // Start initialization
+    this.initPromise = (async () => {
+      console.log("[Neo4j] Initializing connection...");
+
+      // Fetch credentials from Secrets Manager if not provided
+      const uri = this.neo4jUri || await fetchSecret("NEO4J_URI").catch(() => "bolt://localhost:7687");
+      const user = this.neo4jUser || await fetchSecret("NEO4J_USER").catch(() => "neo4j");
+      const password = this.neo4jPassword || await fetchSecret("NEO4J_PASSWORD").catch(() => "password");
+
+      console.log(`[Neo4j] Connecting to ${uri} as ${user}`);
+
+      // Create driver
+      this.driver = neo4j.driver(uri, neo4j.auth.basic(user, password));
+      this.initialized = true;
+
+      console.log("[Neo4j] ✓ Connection initialized successfully");
+    })();
+
+    await this.initPromise;
   }
 
   /**
    * Close Neo4j driver.
    */
   async close(): Promise<void> {
-    await this.driver.close();
+    if (this.driver) {
+      await this.driver.close();
+      this.driver = null;
+      this.initialized = false;
+      this.initPromise = null;
+    }
   }
 
   /**
@@ -63,7 +96,7 @@ class Neo4jToolsManager {
    * @param value - Value to serialize
    * @returns JSON-serializable value
    */
-  private _serializeValue(value: any): any {
+  private serializeValue(value: any): any {
     // Check for Neo4j types using type checking
     if (value === null || value === undefined) {
       return value;
@@ -75,7 +108,7 @@ class Neo4jToolsManager {
         type: "node",
         id: value.identity ? value.identity.toNumber() : value.id,
         labels: value.labels || [],
-        properties: this._serializeObject(value.properties || {}),
+        properties: this.serializeObject(value.properties || {}),
       };
     }
 
@@ -84,10 +117,10 @@ class Neo4jToolsManager {
       return {
         type: "relationship",
         id: value.identity ? value.identity.toNumber() : value.id,
-        type_name: value.type,
-        start_node: value.start ? value.start.toNumber() : value.start_node,
-        end_node: value.end ? value.end.toNumber() : value.end_node,
-        properties: this._serializeObject(value.properties || {}),
+        typeName: value.type,
+        startNode: value.start ? value.start.toNumber() : value.start_node,
+        endNode: value.end ? value.end.toNumber() : value.end_node,
+        properties: this.serializeObject(value.properties || {}),
       };
     }
 
@@ -95,10 +128,10 @@ class Neo4jToolsManager {
     if (value.constructor.name === "Path" || (value.segments !== undefined && Array.isArray(value.segments))) {
       return {
         type: "path",
-        nodes: (value.segments?.map((seg: any) => this._serializeValue(seg.start)) || []).concat(
-          value.segments && value.segments.length > 0 ? this._serializeValue(value.segments[value.segments.length - 1].end) : []
+        nodes: (value.segments?.map((seg: any) => this.serializeValue(seg.start)) || []).concat(
+          value.segments && value.segments.length > 0 ? this.serializeValue(value.segments[value.segments.length - 1].end) : []
         ),
-        relationships: value.segments?.map((seg: any) => this._serializeValue(seg.relationship)) || [],
+        relationships: value.segments?.map((seg: any) => this.serializeValue(seg.relationship)) || [],
       };
     }
 
@@ -115,12 +148,12 @@ class Neo4jToolsManager {
 
     // Handle arrays
     if (Array.isArray(value)) {
-      return value.map((item) => this._serializeValue(item));
+      return value.map((item) => this.serializeValue(item));
     }
 
     // Handle objects
     if (typeof value === "object" && value !== null) {
-      return this._serializeObject(value);
+      return this.serializeObject(value);
     }
 
     return value;
@@ -129,10 +162,10 @@ class Neo4jToolsManager {
   /**
    * Serialize object properties.
    */
-  private _serializeObject(obj: QueryParams): QueryParams {
+  private serializeObject(obj: QueryParams): QueryParams {
     const result: QueryParams = {};
     for (const [key, val] of Object.entries(obj)) {
-      result[key] = this._serializeValue(val);
+      result[key] = this.serializeValue(val);
     }
     return result;
   }
@@ -150,6 +183,8 @@ class Neo4jToolsManager {
     parameters: QueryParams = {},
     limit: number = 100
   ): Promise<QueryResult[]> {
+    await this.ensureInitialized();
+
     let query = cypherQuery;
 
     // Add limit if not in query
@@ -160,7 +195,7 @@ class Neo4jToolsManager {
     const results: QueryResult[] = [];
 
     try {
-      const session: Session = this.driver.session();
+      const session: Session = this.driver!.session();
       try {
         const result = await session.run(query, parameters);
 
@@ -168,7 +203,7 @@ class Neo4jToolsManager {
           const recordDict: QueryResult = {};
           for (const key of record.keys) {
             const value = record.get(key);
-            recordDict[key as string] = this._serializeValue(value);
+            recordDict[key as string] = this.serializeValue(value);
           }
           results.push(recordDict);
         }
@@ -208,7 +243,7 @@ class Neo4jToolsManager {
     const cypherParts: string[] = [];
 
     // Match starting entities
-    cypherParts.push("MATCH (start) WHERE start.canonical_id IN $entity_ids");
+    cypherParts.push("MATCH (start) WHERE start.canonical_id IN $entityIds");
 
     // Build pattern for expansion
     let relFilter = "";
@@ -224,7 +259,7 @@ class Neo4jToolsManager {
 
     // Add community filter if specified
     if (communityId) {
-      cypherParts.push("WHERE r.community_id = $community_id");
+      cypherParts.push("WHERE r.community_id = $communityId");
     }
 
     // Return results
@@ -244,9 +279,9 @@ class Neo4jToolsManager {
 
     const cypherQuery = cypherParts.join("\n");
 
-    const parameters: QueryParams = { entity_ids: entityIds };
+    const parameters: QueryParams = { entityIds: entityIds };
     if (communityId) {
-      parameters.community_id = communityId;
+      parameters.communityId = communityId;
     }
 
     return this.executeCypherQuery(cypherQuery, parameters, limit);
@@ -274,23 +309,23 @@ class Neo4jToolsManager {
 
     // Build WHERE clause
     if (subjectIds && subjectIds.length > 0) {
-      conditions.push("subject.canonical_id IN $subject_ids");
-      parameters.subject_ids = subjectIds;
+      conditions.push("subject.canonical_id IN $subjectIds");
+      parameters.subjectIds = subjectIds;
     }
 
     if (objectIds && objectIds.length > 0) {
-      conditions.push("object.canonical_id IN $object_ids");
-      parameters.object_ids = objectIds;
+      conditions.push("object.canonical_id IN $objectIds");
+      parameters.objectIds = objectIds;
     }
 
     if (predicateIds && predicateIds.length > 0) {
-      conditions.push("r.canonical_id IN $predicate_ids");
-      parameters.predicate_ids = predicateIds;
+      conditions.push("r.canonical_id IN $predicateIds");
+      parameters.predicateIds = predicateIds;
     }
 
     if (communityId) {
-      conditions.push("r.community_id = $community_id");
-      parameters.community_id = communityId;
+      conditions.push("r.community_id = $communityId");
+      parameters.communityId = communityId;
     }
 
     const whereClause = conditions.length > 0 ? conditions.join(" AND ") : "true";
@@ -335,7 +370,7 @@ function _getMarkdownManager(requestId?: string): MarkdownToolsManager {
  * The query results are automatically serialized to JSON format.
  */
 export const executeCypherQueryTool = tool(
-  async (input: { cypher_query: string; parameters?: string }): Promise<string> => {
+  async (input: { cypherQuery: string; parameters?: string }): Promise<string> => {
     const manager = _getManager();
 
     // Parse parameters
@@ -348,7 +383,7 @@ export const executeCypherQueryTool = tool(
       }
     }
 
-    const results = await manager.executeCypherQuery(input.cypher_query, params);
+    const results = await manager.executeCypherQuery(input.cypherQuery, params);
     return JSON.stringify(results, null, 2);
   },
   {
@@ -356,7 +391,7 @@ export const executeCypherQueryTool = tool(
     description:
       "Execute a Cypher query on the Neo4j knowledge graph. Use this tool to run custom Cypher queries to retrieve information from the graph. The query results are automatically serialized to JSON format.",
     schema: z.object({
-      cypher_query: z.string().describe("The Cypher query string to execute"),
+      cypherQuery: z.string().describe("The Cypher query string to execute"),
       parameters: z.string().optional().describe('JSON string of query parameters (default: "{}")'),
     }),
   }
@@ -371,26 +406,26 @@ export const executeCypherQueryTool = tool(
  */
 export const expandGraphQueryTool = tool(
   async (input: {
-    entity_ids: string;
-    relationship_types?: string;
-    community_id?: string;
+    entityIds: string;
+    relationshipTypes?: string;
+    communityId?: string;
     depth?: number;
     limit?: number;
   }): Promise<string> => {
     const manager = _getManager();
 
     // Parse inputs
-    const ids = input.entity_ids
+    const ids = input.entityIds
       .split(",")
       .map((eid) => eid.trim())
       .filter((eid) => eid.length > 0);
-    const relTypes = input.relationship_types
-      ? input.relationship_types
+    const relTypes = input.relationshipTypes
+      ? input.relationshipTypes
           .split(",")
           .map((rt) => rt.trim())
           .filter((rt) => rt.length > 0)
       : undefined;
-    const commId = input.community_id || undefined;
+    const commId = input.communityId || undefined;
     const depth = input.depth || 1;
     const limit = input.limit || 50;
 
@@ -402,9 +437,9 @@ export const expandGraphQueryTool = tool(
     description:
       "Expand graph from entities to discover connected nodes and relationships. Use this tool to explore the graph starting from known entities. It will find all connected nodes within the specified depth and optionally filter by relationship types and community ID.",
     schema: z.object({
-      entity_ids: z.string().describe("Comma-separated list of entity canonical IDs to start from"),
-      relationship_types: z.string().optional().describe("Comma-separated relationship types to filter (empty for all)"),
-      community_id: z.string().optional().describe("Community ID to filter results (empty for all communities)"),
+      entityIds: z.string().describe("Comma-separated list of entity canonical IDs to start from"),
+      relationshipTypes: z.string().optional().describe("Comma-separated relationship types to filter (empty for all)"),
+      communityId: z.string().optional().describe("Community ID to filter results (empty for all communities)"),
       depth: z.number().optional().describe("Depth of graph expansion, 1-3 (default: 1)"),
       limit: z.number().optional().describe("Maximum number of results to return (default: 50)"),
     }),
@@ -420,34 +455,34 @@ export const expandGraphQueryTool = tool(
  */
 export const queryByCanonicalIdsTool = tool(
   async (input: {
-    subject_ids?: string;
-    predicate_ids?: string;
-    object_ids?: string;
-    community_id?: string;
+    subjectIds?: string;
+    predicateIds?: string;
+    objectIds?: string;
+    communityId?: string;
     limit?: number;
   }): Promise<string> => {
     const manager = _getManager();
 
     // Parse inputs
-    const subjIds = input.subject_ids
-      ? input.subject_ids
+    const subjIds = input.subjectIds
+      ? input.subjectIds
           .split(",")
           .map((sid) => sid.trim())
           .filter((sid) => sid.length > 0)
       : undefined;
-    const predIds = input.predicate_ids
-      ? input.predicate_ids
+    const predIds = input.predicateIds
+      ? input.predicateIds
           .split(",")
           .map((pid) => pid.trim())
           .filter((pid) => pid.length > 0)
       : undefined;
-    const objIds = input.object_ids
-      ? input.object_ids
+    const objIds = input.objectIds
+      ? input.objectIds
           .split(",")
           .map((oid) => oid.trim())
           .filter((oid) => oid.length > 0)
       : undefined;
-    const commId = input.community_id || undefined;
+    const commId = input.communityId || undefined;
     const limit = input.limit || 50;
 
     const results = await manager.queryByCanonicalIds(subjIds, predIds, objIds, commId, limit);
@@ -458,10 +493,10 @@ export const queryByCanonicalIdsTool = tool(
     description:
       "Query graph using canonical IDs from Qdrant registries. Use this tool to find triples matching specific subjects, predicates, and objects by their canonical IDs. This is the most precise way to query the graph after getting canonical IDs from Qdrant.",
     schema: z.object({
-      subject_ids: z.string().optional().describe("Comma-separated subject canonical IDs (empty for any)"),
-      predicate_ids: z.string().optional().describe("Comma-separated predicate canonical IDs (empty for any)"),
-      object_ids: z.string().optional().describe("Comma-separated object canonical IDs (empty for any)"),
-      community_id: z.string().optional().describe("Community ID to filter results (empty for all communities)"),
+      subjectIds: z.string().optional().describe("Comma-separated subject canonical IDs (empty for any)"),
+      predicateIds: z.string().optional().describe("Comma-separated predicate canonical IDs (empty for any)"),
+      objectIds: z.string().optional().describe("Comma-separated object canonical IDs (empty for any)"),
+      communityId: z.string().optional().describe("Community ID to filter results (empty for all communities)"),
       limit: z.number().optional().describe("Maximum number of results to return (default: 50)"),
     }),
   }
@@ -476,13 +511,13 @@ export const queryByCanonicalIdsTool = tool(
  */
 export const executeAndSaveQueryTool = tool(
   async (input: {
-    cypher_query: string;
-    strategy_name: string;
-    request_id?: string;
+    cypherQuery: string;
+    strategyName: string;
+    requestId?: string;
     parameters?: string;
   }): Promise<string> => {
     const manager = _getManager();
-    const markdownManager = _getMarkdownManager(input.request_id);
+    const markdownManager = _getMarkdownManager(input.requestId);
 
     // Parse parameters
     let params: QueryParams = {};
@@ -494,15 +529,15 @@ export const executeAndSaveQueryTool = tool(
       }
     }
 
-    const results = await manager.executeCypherQuery(input.cypher_query, params);
+    const results = await manager.executeCypherQuery(input.cypherQuery, params);
 
     // Save results to markdown file
     try {
       const filepath = await markdownManager.writeQueryResults(
-        input.strategy_name,
-        input.cypher_query,
+        input.strategyName,
+        input.cypherQuery,
         results,
-        { parameters: params, request_id: input.request_id }
+        { parameters: params, requestId: input.requestId }
       );
       return `Query executed successfully. ${results.length} records saved to: ${filepath}`;
     } catch (error) {
@@ -515,9 +550,9 @@ export const executeAndSaveQueryTool = tool(
     description:
       "Execute a Cypher query and immediately save results to a markdown file. Use this combined tool instead of calling execute_cypher_query and write_query_results separately. It avoids passing large JSON blobs between tool calls, which can cause parse errors.",
     schema: z.object({
-      cypher_query: z.string().describe("The Cypher query string to execute"),
-      strategy_name: z.string().describe("Name describing the query strategy (used in the filename)"),
-      request_id: z.string().optional().describe("Request ID to organize results by request"),
+      cypherQuery: z.string().describe("The Cypher query string to execute"),
+      strategyName: z.string().describe("Name describing the query strategy (used in the filename)"),
+      requestId: z.string().optional().describe("Request ID to organize results by request"),
       parameters: z.string().optional().describe('JSON string of query parameters (default: "{}")'),
     }),
   }

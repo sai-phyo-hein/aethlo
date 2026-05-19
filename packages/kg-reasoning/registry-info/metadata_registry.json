@@ -1,0 +1,18 @@
+{
+  "collection_name": "ci_metadata_registry",
+  "description": "Metadata registry for document metadata storage and retrieval",
+  "triple_role": "metadata",
+  "sparse_vector_name": "metadata_vector",
+  "vector_config": {
+    "datatype": "float32",
+    "distance": "Cosine",
+    "hnsw_config": {
+      "ef_construct": 256,
+      "m": 24,
+      "payload_m": 24
+    },
+    "on_disk": false,
+    "size": 1536
+  },
+  "vector_name": "metadata"
+}
