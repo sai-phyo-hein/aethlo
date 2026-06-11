@@ -10,11 +10,13 @@
 import { OrchestratorAgent } from "../agents/orchestrator";
 import { SynthesizerAgent } from "../agents/synthesizer";
 import { WorkerAgent } from "../agents/worker";
+import { PreProcessor } from "../agents/preprocessor";
 import { setMarkdownManager } from "../agents/tools/markdown-tools";
 import {
     MultiAgentState,
     createInitialState,
     updateStateFromOrchestrator,
+    updateStateFromPreprocessor,
     updateStateFromWorker,
     updateStateFromSynthesizer,
 } from "./state";
@@ -135,6 +137,79 @@ function extractToolErrors(messages: any[], step: string): ToolCallError[] {
 }
 
 /**
+ * PreProcessor node: Runs 9-step pipeline before orchestrator.
+ *
+ * Expands query, searches evidence, filters with LLM, resolves canonical IDs.
+ * Non-fatal: on failure, orchestrator falls back to original ReAct behavior.
+ *
+ * @param state - Current workflow state
+ * @param streamCallback - Optional callback for streaming progress updates
+ * @returns Updated state with pre-processor results
+ */
+export async function preprocessorNode(
+    state: MultiAgentState,
+    streamCallback?: StreamCallback
+): Promise<MultiAgentState> {
+    console.log("\n" + "=".repeat(60));
+    console.log("🔍 PRE-PROCESSOR AGENT");
+    console.log("=".repeat(60));
+
+    await streamCallback?.({
+        type: "node_start",
+        node: "preprocessor",
+        message: "Pre-processing query...",
+    });
+
+    try {
+        let updatedState = { ...state, currentStep: "preprocessor_running" };
+
+        const preprocessor = new PreProcessor(
+            updatedState.llmProvider,
+            process.env.PREPROCESSING_MODEL || process.env.WORKER_MODEL || "gpt-4o-mini"
+        );
+
+        const result = await preprocessor.run(updatedState.userQuery);
+        updatedState = updateStateFromPreprocessor(updatedState, result);
+
+        console.log(`\n  ✅ Pre-processor complete:`);
+        console.log(`     - Query type: ${updatedState.preprocessor_query_type}`);
+        console.log(`     - Entity IDs: ${updatedState.preprocessor_entity_ids.length}`);
+        console.log(`     - Predicate IDs: ${updatedState.preprocessor_predicate_ids.length}`);
+        console.log(`     - Community IDs: ${updatedState.preprocessor_community_ids.length}`);
+        console.log(`     - Needs pathing: ${updatedState.preprocessor_needs_pathing}`);
+        console.log(`     - Needs community: ${updatedState.preprocessor_needs_community}`);
+
+        await streamCallback?.({
+            type: "node_complete",
+            node: "preprocessor",
+            message: "Pre-processor complete",
+            details: {
+                queryType: updatedState.preprocessor_query_type,
+                entityIds: updatedState.preprocessor_entity_ids.length,
+                predicateIds: updatedState.preprocessor_predicate_ids.length,
+            },
+        });
+
+        return updatedState;
+
+    } catch (error) {
+        console.log(`\n  ⚠️  Pre-processor failed: ${error}`);
+        console.log("     Orchestrator will use original ReAct flow");
+
+        await streamCallback?.({
+            type: "node_progress",
+            node: "preprocessor",
+            message: `Pre-processor fallback: ${error instanceof Error ? error.message : String(error)}`,
+        });
+
+        return {
+            ...state,
+            currentStep: "preprocessor_fallback",
+        };
+    }
+}
+
+/**
  * Orchestrator node: Analyzes query and plans strategies.
  * 
  * This is the first node in the multi-agent workflow. It:
@@ -187,16 +262,27 @@ export async function orchestratorNode(
 
         // Analyze user query and plan strategies
         console.log(`\nAnalyzing query: "${updatedState.userQuery}"`);
-        
+
         await streamCallback?.({
             type: "node_progress",
             node: "orchestrator",
             message: "Analyzing query and planning strategies...",
         });
-        
+
+        // Use context-aware planning if pre-processor resolved IDs
+        const hasPreprocessorResults =
+            (updatedState as any).preprocessor_entity_ids?.length > 0 ||
+            (updatedState as any).preprocessor_predicate_ids?.length > 0;
+
         let result: any;
         try {
-            result = await orchestrator.analyzeAndPlan(updatedState.userQuery);
+            if (hasPreprocessorResults) {
+                console.log("[Orchestrator] Using context-aware mode (pre-processor IDs available)");
+                result = await orchestrator.analyzeAndPlanWithContext(updatedState);
+            } else {
+                console.log("[Orchestrator] Using ReAct mode (no pre-processor IDs)");
+                result = await orchestrator.analyzeAndPlan(updatedState.userQuery);
+            }
         } catch (planError) {
             console.error(`\n❌ Failed to analyze and plan:`);
             console.error(`   Error: ${planError instanceof Error ? planError.message : String(planError)}`);
@@ -710,6 +796,9 @@ export async function runMultiAgentWorkflow(params: {
         neo4jUser: params.neo4jUser || process.env.NEO4J_USER,
         neo4jPassword: params.neo4jPassword || process.env.NEO4J_PASSWORD,
     });
+
+    // Execute preprocessor
+    state = await preprocessorNode(state, params.streamCallback);
 
     // Execute orchestrator
     state = await orchestratorNode(state, params.streamCallback);

@@ -5,6 +5,10 @@ import { OpenAI } from "openai";
 const secretsClient = new SecretsManagerClient({ region: "ap-southeast-1" });
 let cachedSecrets: Record<string, string> = {};
 
+// Module-level client caches — avoids re-creating HTTP connection pools per call.
+const _embeddingClientCache: Record<string, OpenAI> = {};
+const _reasoningLLMCache: Record<string, ChatOpenAI> = {};
+
 export async function fetchSecret(secretName: string): Promise<string> {
     if (cachedSecrets[secretName]) {
         console.log(`[Secrets Manager] Using cached secret: ${secretName}`);
@@ -46,25 +50,32 @@ const PROVIDER_BASE_URLS: Record<string, string> = {
 }
 
 export async function getReasoningLLM(llmProvider: string, llmModel: string, temperature: number = 0.1) {
+    // Check cache first — avoids re-creating HTTP connection pools per call.
+    const cacheKey = `${llmProvider}:${llmModel}:${temperature}`;
+    if (cacheKey in _reasoningLLMCache) {
+        console.log("[Model Setup] ✓ Returning cached ChatOpenAI instance for", cacheKey);
+        return _reasoningLLMCache[cacheKey];
+    }
+
     console.log("[Model Setup] ── Configuration ──────────────────────────");
     console.log("[Model Setup] Provider:", llmProvider);
     console.log("[Model Setup] Model:", llmModel);
     console.log("[Model Setup] Temperature:", temperature);
-    
+
     const apiKeyEnvVar: string = PROVIDER_API_KEY_ENV_VARS[llmProvider];
     if (!apiKeyEnvVar) {
         console.error("[Model Setup] ❌ Unsupported LLM provider:", llmProvider);
         throw new Error(`Unsupported LLM provider: ${llmProvider}`);
     }
     console.log("[Model Setup] API Key Secret Name:", apiKeyEnvVar);
-    
+
     const baseUrl = PROVIDER_BASE_URLS[llmProvider];
     if (!baseUrl) {
         console.error("[Model Setup] ❌ Base URL not defined for provider:", llmProvider);
         throw new Error(`Base URL not defined for provider: ${llmProvider}`);
     }
     console.log("[Model Setup] Base URL:", baseUrl);
-    
+
     console.log("[Model Setup] Fetching API key from AWS Secrets Manager...");
     const apiKey = await fetchSecret(apiKeyEnvVar);
     console.log("[Model Setup] ✓ API key retrieved successfully from Secrets Manager");
@@ -84,7 +95,7 @@ export async function getReasoningLLM(llmProvider: string, llmModel: string, tem
     console.log("[Model Setup] Creating ChatOpenAI instance...");
     const llm = new ChatOpenAI(kwargs);
     console.log("[Model Setup] ✓ ChatOpenAI instance created successfully");
-    
+
     // Add callbacks to log requests/responses for debugging
     llm.callbacks = [{
         handleLLMStart: async (_llm, prompts) => {
@@ -106,7 +117,9 @@ export async function getReasoningLLM(llmProvider: string, llmModel: string, tem
             console.error("[LLM Error] Code:", (error as any).code);
         }
     }];
-    
+
+    // Cache the instance
+    _reasoningLLMCache[cacheKey] = llm;
     console.log("[Model Setup] ────────────────────────────────────────────");
 
     return llm;
@@ -114,8 +127,13 @@ export async function getReasoningLLM(llmProvider: string, llmModel: string, tem
 
 
 export async function getEmbeddingClient() {
-    // Return an OpenAI-compatible client configure for the active Embedding provider
+    // Return a cached OpenAI-compatible client for the active Embedding provider.
+    // Client is cached by provider so the HTTP connection pool is reused.
     const provider = process.env.EMBEDDING_PROVIDER || "openai";
+    if (provider in _embeddingClientCache) {
+        return _embeddingClientCache[provider];
+    }
+
     const apiKeyEnvVar: string = PROVIDER_API_KEY_ENV_VARS[provider];
     if (!apiKeyEnvVar) {
         throw new Error(`Unsupported embedding provider: ${provider}`);
@@ -133,6 +151,7 @@ export async function getEmbeddingClient() {
         }
     };
 
-    // For now we return a ChatOpenAI client since it can handle both chat and embedding requests with the right configuration
-    return new OpenAI(kwargs);
+    const client = new OpenAI(kwargs);
+    _embeddingClientCache[provider] = client;
+    return client;
 }

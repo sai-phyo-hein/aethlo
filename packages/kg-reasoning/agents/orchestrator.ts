@@ -21,6 +21,7 @@ import {
   getAllCommunityIds,
 } from "./tools/qdrant-tools";
 import { getCommunitiesFromRelationshipsTool, getTopConnectedNodesTool } from "./tools/neo4j-tools";
+import type { MultiAgentState } from "../workflows/state";
 
 
 const ORCHESTRATOR_SYSTEM_PROMPT = `You are an Orchestrator Agent for a knowledge graph reasoning system.
@@ -116,26 +117,65 @@ If get_canonical_entities and get_canonical_predicates return no matches:
 - Maximum 5 strategies - prioritize the most promising approaches
 - Each strategy should be distinct and offer a different perspective
 
+Output your final plan as a structured JSON object with a "strategies" list.`;
+
+
+const ORCHESTRATOR_CONTEXT_PROMPT = `You are an Orchestrator Agent for a knowledge graph reasoning system.
+
+A pre-processor has already resolved canonical entity IDs and predicate IDs from the evidence.
+Your job is to plan up to 5 query strategies using the provided IDs — you do NOT need to call
+entity/predicate lookup tools.
+
+## Pre-Processed Context (already resolved)
+
+You will receive a context block containing:
+- **Entity Canonical IDs**: UUIDs with human-readable names and match scores
+- **Predicate Canonical IDs**: UUIDs with human-readable names and match scores
+- **Community IDs**: Community identifiers detected from evidence
+- **Query Type Hint**: "pathing" (multiple entities to connect), "exploration" (surroundings of one entity), "community" (village/area context), or "general"
+- **Needs Pathing**: Whether the question asks about connections between entities
+- **Needs Community**: Whether community_id filtering is required
+
+## Strategy Planning
+
+Based on the pre-resolved canonical IDs, plan up to 5 strategies:
+
+1. **Direct Connections** (approach: "direct"): Direct triples involving the entities
+2. **Graph Expansion** (approach: "expansion"): 1-hop or 2-hop neighborhood exploration
+3. **Predicate-based** (approach: "direct" with predicates): Connections using specific relationship types
+4. **Path Finding** (approach: "path"): Paths between entities (when needs_pathing is true and ≥2 entities)
+5. **Community Exploration** (approach: "community_exploration"): All relationships filtered by community_id (when needs_community is true)
+
+## Strategy Format
+
+Each strategy must include:
+- **name**: Short descriptive name
+- **description**: What this strategy aims to find
+- **approach**: "direct", "expansion", "path", or "community_exploration"
+- **canonical_ids**: { "entities": [...], "predicates": [...] } — use the UUIDs from context
+- **community_ids**: Relevant community IDs (if applicable)
+- **parameters**: Additional parameters (limit, depth, etc.)
+
+## Rules
+
+- Do NOT call get_canonical_entities, get_canonical_predicates, or search_evidence — IDs are already resolved
+- Use community/label tools ONLY if you need additional context beyond what the pre-processor provided
+- Maximum 5 strategies — prioritize based on the query type hint
+- Each strategy should be distinct and offer a different perspective
+- Use actual UUIDs from the context block, not placeholder text
+
 ## Output Format
 
-For each user query, follow these steps:
-
-1. **Detect if this is a broad community query**: Check if the query is asking for general/comprehensive information about a community (e.g., "What can we know about หมู่ 1?", "Tell me about Moo 1") vs a specific question.
-
-2. **Get community IDs if community-based**: If the question mentions a specific village or moo/หมู่, call \`get_community_ids_from_relationships()\` to see available communities, then match the query to the correct community_id.
-
-3. **For BROAD community queries, create 3 parallel strategies**:
-   a. Entity-based: Find entities matching the community name and query their connections
-   b. Label-based: Get entities from relevant label groups (Community, Person, Activity, etc.)
-   c. Community-exploration: Query ALL relationships filtered by the community_id (approach: "community_exploration")
-
-4. **For specific community queries**: Use regular entity/predicate-based strategies with community_id filter
-
-5. **For non-community queries**: Use the tools to find canonical entities and predicates, then plan diverse strategies
-
-**IMPORTANT**: Return ONLY valid JSON with actual data from tool results, not template placeholders.
-
-Output your final plan as a structured JSON object with a "strategies" list.`;
+Return a JSON object:
+\`\`\`json
+{
+  "query_type": "<from context>",
+  "entities_found": ["<entity UUIDs from context>"],
+  "predicates_found": ["<predicate UUIDs from context>"],
+  "communities_identified": ["<community IDs from context>"],
+  "strategies": [ ... ]
+}
+\`\`\``;
 
 interface StrategyParameters {
   limit?: number;
@@ -277,10 +317,53 @@ export class OrchestratorAgent {
       console.log("[Orchestrator] LLM ready:", !!this.llm);
       console.log("[Orchestrator] Tools count:", this.tools.length);
       
-      // Execute agent with system prompt + user query
+      // Build enhanced query with additional instructions (matching Python's analyze_and_plan pattern)
+      const enhancedQuery = `${userQuery}
+
+Please:
+1. **Detect if this is a broad community query**: Check if the query is asking for general/comprehensive information about a community (e.g., "What can we know about หมู่ 1?", "Tell me about Moo 1") vs a specific question.
+
+2. **Get community IDs if community-based**: If the question mentions a specific village or moo/หมู่, call \`get_community_ids_from_relationships()\` to see available communities, then match the query to the correct community_id.
+
+3. **For BROAD community queries, create 3 parallel strategies**:
+   a. Entity-based: Find entities matching the community name and query their connections
+   b. Label-based: Get entities from relevant label groups (Community, Person, Activity, etc.)
+   c. Community-exploration: Query ALL relationships filtered by the community_id (approach: "community_exploration")
+
+4. **For specific community queries**: Use regular entity/predicate-based strategies with community_id filter
+
+5. **For non-community queries**: Use the tools to find canonical entities and predicates, then plan diverse strategies
+
+**IMPORTANT**: Return ONLY valid JSON with actual data from tool results, not template placeholders.
+
+Output your final plan in this JSON format:
+\`\`\`json
+{
+  "query_type": "broad_community" | "specific_community" | "general",
+  "entities_found": ["uuid-1", "uuid-2"],
+  "predicates_found": ["uuid-3"],
+  "communities_identified": ["community_id_1"],
+  "strategies": [
+    {
+      "name": "entity_direct_query",
+      "description": "Query direct connections of Community entities",
+      "approach": "direct",
+      "canonical_ids": {
+        "entities": ["uuid-1", "uuid-2"],
+        "predicates": []
+      },
+      "community_ids": ["community_id_1"],
+      "parameters": {"limit": 50}
+    }
+  ]
+}
+\`\`\`
+
+Replace the example UUIDs above with actual canonical_ids from your tool calls. Do NOT use placeholder text like "[...list...]" - use real values.`;
+
+      // Execute agent with system prompt (via createAgent) + enhanced user query
       const messages: BaseMessage[] = [
-        // new SystemMessage({ content: ORCHESTRATOR_SYSTEM_PROMPT }),
-        new HumanMessage({ content: userQuery })
+        new HumanMessage({ content: enhancedQuery })
       ];
       console.log("[Orchestrator] Message prepared, length:", JSON.stringify(messages).length, "bytes");
       console.log("[Orchestrator] Invoking agent...");
@@ -560,6 +643,154 @@ export class OrchestratorAgent {
       labelGroupsUsed: plan.label_groups_used || plan.labelGroupsUsed,
       labelsSelected: plan.labels_selected || plan.labelsSelected,
     };
+  }
+
+  /**
+   * Plan strategies using pre-resolved canonical IDs from the pre-processor.
+   *
+   * This bypasses entity/predicate lookup tools — the IDs are already resolved.
+   * Makes a single-shot LLM call instead of running the full ReAct agent.
+   * Falls back to direct strategy building if the LLM response can't be parsed.
+   *
+   * @param state - Current workflow state containing pre-processor results
+   * @returns Plan containing strategies and metadata
+   */
+  async analyzeAndPlanWithContext(state: MultiAgentState): Promise<OrchestratorPlan> {
+    if (!this.llm) {
+      await this.initialize();
+    }
+
+    const entityIds: string[] = (state as any).preprocessor_entity_ids || [];
+    const predicateIds: string[] = (state as any).preprocessor_predicate_ids || [];
+    const communityIds: string[] = (state as any).preprocessor_community_ids || [];
+    const entityDetails: Record<string, any> = (state as any).preprocessor_entity_details || {};
+    const predicateDetails: Record<string, any> = (state as any).preprocessor_predicate_details || {};
+    const queryType: string = (state as any).preprocessor_query_type || "general";
+    const needsPathing: boolean = (state as any).preprocessor_needs_pathing || false;
+    const needsCommunity: boolean = (state as any).preprocessor_needs_community || false;
+    const userQuery = state.userQuery;
+
+    // Build context block for the prompt
+    const entityLines = entityIds.map((cid: string) => {
+      const info = entityDetails[cid] || {};
+      return `  - ${cid} (name: "${info.name || "?"}", score: ${(info.score || 0).toFixed(2)})`;
+    });
+
+    const predicateLines = predicateIds.map((cid: string) => {
+      const info = predicateDetails[cid] || {};
+      return `  - ${cid} (name: "${info.name || "?"}", score: ${(info.score || 0).toFixed(2)})`;
+    });
+
+    const contextBlock = `## Pre-Processed Context
+
+### Entity Canonical IDs (already resolved — do NOT re-resolve):
+${entityLines.length ? entityLines.join("\n") : "  (none)"}
+
+### Predicate Canonical IDs (already resolved — do NOT re-resolve):
+${predicateLines.length ? predicateLines.join("\n") : "  (none)"}
+
+### Community IDs: ${JSON.stringify(communityIds)}
+### Query Type: ${queryType}
+### Needs Pathing: ${needsPathing}
+### Needs Community: ${needsCommunity}`;
+
+    // Single-shot LLM call — no ReAct agent, no tools.
+    // Pre-processor already resolved all IDs; the orchestrator just formats strategies.
+    const messages = [
+      new SystemMessage({ content: ORCHESTRATOR_CONTEXT_PROMPT }),
+      new HumanMessage({
+        content: `${contextBlock}\n\nUser Question: ${userQuery}\n\nPlan up to 5 strategies using the canonical IDs above. Return ONLY valid JSON.`,
+      }),
+    ];
+
+    console.log("\n[Orchestrator Debug] ── Context-aware mode (single-shot) ──────");
+    const response = await this.llm!.invoke(messages);
+    const output = response.content as string;
+    const preview = output.substring(0, 300).replace(/\n/g, " ");
+    console.log(`  [ai_response] ${preview}${output.length > 300 ? "..." : ""}`);
+    console.log("[Orchestrator Debug] ────────────────────────────────────────────\n");
+
+    // Parse JSON from output
+    let plan: OrchestratorPlan | null = this.parseJsonFromOutput(output);
+
+    if (!plan || !plan.strategies || plan.strategies.length === 0) {
+      // Fallback: build strategies directly from pre-resolved IDs
+      console.log("[Orchestrator Debug] LLM JSON parse failed — building strategies directly");
+      plan = {
+        queryType,
+        entitiesFound: entityIds,
+        predicatesFound: predicateIds,
+        communitiesIdentified: communityIds,
+        strategies: this.buildComprehensiveStrategies(
+          entityIds,
+          predicateIds,
+          communityIds
+        ),
+        resolutionMethod: "preprocessor_direct",
+      };
+
+      // Add community exploration if needed
+      if (needsCommunity && communityIds.length > 0) {
+        plan.strategies.push({
+          name: "community_exploration",
+          description: "Explore all relationships and entities within the community",
+          approach: "community_exploration",
+          canonicalIds: { entities: [], predicates: [] },
+          communityIds,
+          parameters: { limit: 100 },
+        });
+      }
+
+      plan.strategies = plan.strategies.slice(0, 5);
+    } else {
+      plan.resolutionMethod = "preprocessor_llm";
+    }
+
+    plan.rawOutput = output;
+    plan.userQuery = userQuery;
+    return plan;
+  }
+
+  /**
+   * Try multiple methods to extract JSON from LLM output.
+   */
+  private parseJsonFromOutput(output: string): OrchestratorPlan | null {
+    // Method 1: markdown code fence with json tag
+    let match = output.match(/```json\s*(\{[\s\S]*?\})\s*```/);
+    if (match) {
+      try {
+        return this.normalizePlanKeys(JSON.parse(match[1]));
+      } catch { /* continue */ }
+    }
+
+    // Method 2: markdown code fence without json tag
+    match = output.match(/```\s*(\{[\s\S]*?\})\s*```/);
+    if (match) {
+      try {
+        return this.normalizePlanKeys(JSON.parse(match[1]));
+      } catch { /* continue */ }
+    }
+
+    // Method 3: bare JSON object
+    const startIdx = output.indexOf("{");
+    if (startIdx !== -1) {
+      let braceCount = 0;
+      let endIdx = startIdx;
+      for (let i = startIdx; i < output.length; i++) {
+        if (output[i] === "{") braceCount++;
+        else if (output[i] === "}") {
+          braceCount--;
+          if (braceCount === 0) { endIdx = i + 1; break; }
+        }
+      }
+      if (endIdx > startIdx) {
+        try {
+          return this.normalizePlanKeys(JSON.parse(output.substring(startIdx, endIdx)));
+        } catch { /* continue */ }
+      }
+    }
+
+    return null;
   }
 
   /**

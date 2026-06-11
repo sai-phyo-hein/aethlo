@@ -4,7 +4,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { OrchestratorAgent } from "./orchestrator";
-import { HumanMessage, AIMessage } from "@langchain/core/messages";
+import { AIMessage } from "@langchain/core/messages";
 
 // Mock the dependencies
 vi.mock("../utils/model-setup", () => ({

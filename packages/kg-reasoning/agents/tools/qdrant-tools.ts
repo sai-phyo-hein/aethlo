@@ -59,6 +59,16 @@ interface EntityResult {
     metadata: Record<string, any>;
 }
 
+interface EvidenceResult {
+    query: string;
+    score: number;
+    entities: string[];
+    predicates: string[];
+    evidence_quote: string;
+    evidence_quote_en: string;
+    community_id: string | null;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Manager class
 // ─────────────────────────────────────────────────────────────────────────────
@@ -173,132 +183,224 @@ class QdrantToolsManager {
     }
 
     /**
+     * Get evidence embeddings using text-embedding-3-large at higher dimensions.
+     */
+    async getEvidenceEmbeddings(texts: string[]): Promise<number[][]> {
+        try {
+            const client = await getEmbeddingClient();
+            const safeTexts = texts.map(t => t.trim() || " ");
+            const response = await client.embeddings.create({
+                model: process.env.EVIDENCE_EMBEDDING_MODEL || "text-embedding-3-large",
+                input: safeTexts,
+                dimensions: parseInt(process.env.EVIDENCE_VECTOR_DIM || "3072"),
+            });
+            return response.data.map((item: any) => item.embedding);
+        } catch (e) {
+            console.warn(`Warning: Failed to get evidence embeddings: ${e}`);
+            return texts.map(() => Array.from({ length: 3072 }, () => 0));
+        }
+    }
+
+    /**
+     * Parallel canonical ID lookup shared by entity and predicate methods.
+     *
+     * Submits all (name, embedding, vector_name) Qdrant queries concurrently,
+     * then deduplicates per (query_name, canonical_id) keeping the best score.
+     */
+    private async queryRegistryParallel(
+        registryKey: string,
+        names: string[],
+        limit: number,
+        threshold: number,
+        embeddings: number[][]
+    ): Promise<QueryResult[]> {
+        await this.ensureInitialized();
+        const specs = await this.loadRegistrySpecs();
+        const spec = specs[registryKey];
+        if (!spec) {
+            console.warn(`Warning: ${registryKey} spec not found`);
+            return [];
+        }
+        const collection = spec.collectionName;
+        const populated = spec.vectorNames.filter(v => v.endsWith("_en") || v.endsWith("_th"));
+
+        // Build all (name, embedding, vectorName) tasks upfront
+        interface QueryTask {
+            name: string;
+            embedding: number[];
+            vectorName: string;
+        }
+        const tasks: QueryTask[] = [];
+        for (let i = 0; i < names.length; i++) {
+            for (const vectorName of populated) {
+                tasks.push({ name: names[i], embedding: embeddings[i], vectorName });
+            }
+        }
+
+        // Run all queries concurrently
+        const taskResults = await Promise.all(
+            tasks.map(async (task) => {
+                try {
+                    const searchResults = await this.client!.query(collection, {
+                        query: task.embedding,
+                        using: task.vectorName,
+                        limit,
+                        with_payload: true,
+                    });
+                    return (searchResults.points || [])
+                        .filter((point: any) => point.score >= threshold)
+                        .map((point: any) => ({ point, queryName: task.name }));
+                } catch (e) {
+                    console.warn(`Warning: Failed to query ${registryKey} '${task.name}' via ${task.vectorName}: ${e}`);
+                    return [];
+                }
+            })
+        );
+
+        // Flatten and deduplicate by (queryName, canonicalId) keeping best score
+        const best: Record<string, { score: number; point: any }> = {};
+        for (const hits of taskResults) {
+            for (const { point, queryName } of hits) {
+                const cid = point.payload?.canonical_id || String(point.id);
+                const key = `${queryName}::${cid}`;
+                if (!(key in best) || point.score > best[key].score) {
+                    best[key] = { score: point.score, point };
+                }
+            }
+        }
+
+        const results: QueryResult[] = [];
+        for (const [key, { score, point }] of Object.entries(best)) {
+            const queryName = key.split("::")[0];
+            results.push({
+                query: queryName,
+                canonical_id: point.payload?.canonical_id || String(point.id),
+                name: point.payload?.name || "",
+                score,
+                metadata: point.payload || {},
+            });
+        }
+        return results;
+    }
+
+    /**
      * Get canonical entity IDs from entity_registry.
+     * Queries all (entity × vector_name) combinations concurrently.
      */
     async getCanonicalEntities(
         entityNames: string[],
         limit: number = 5,
         threshold: number = 0.7
     ): Promise<QueryResult[]> {
-        await this.ensureInitialized();
         if (!entityNames.length) return [];
-
-        const results: QueryResult[] = [];
         const embeddings = await this.getEmbeddings(entityNames);
-        const specs = await this.loadRegistrySpecs();
-        const spec = specs["entity_registry"];
-
-        if (!spec) {
-            console.warn("Warning: entity_registry spec not found");
-            return [];
-        }
-
-        for (let i = 0; i < entityNames.length; i++) {
-            const entityName = entityNames[i];
-            const embedding = embeddings[i];
-
-            try {
-                const seen: Record<string, number> = {};
-                const pointsById: Record<string, any> = {};
-
-                for (const vectorName of spec.vectorNames) {
-                    const searchResults = await this.client!.query(spec.collectionName, {
-                        query: embedding,
-                        using: vectorName,
-                        limit,
-                        with_payload: true,
-                    });
-
-                    for (const point of searchResults.points || []) {
-                        if (point.score >= threshold) {
-                            const cid = (point.payload?.canonical_id as string) || String(point.id);
-                            if (!(cid in seen) || point.score > seen[cid]) {
-                                seen[cid] = point.score;
-                                pointsById[cid] = point;
-                            }
-                        }
-                    }
-                }
-
-                for (const point of Object.values(pointsById)) {
-                    results.push({
-                        query: entityName,
-                        canonical_id: (point.payload?.canonical_id as string) || String(point.id),
-                        name: (point.payload?.name as string) || "",
-                        score: point.score,
-                        metadata: point.payload as Record<string, any>,
-                    });
-                }
-            } catch (e) {
-                console.warn(`Warning: Failed to query entity '${entityName}': ${e}`);
-            }
-        }
-
-        return results;
+        return this.queryRegistryParallel("entity_registry", entityNames, limit, threshold, embeddings);
     }
 
     /**
      * Get canonical predicate IDs from predicate_registry.
+     * Queries all (predicate × vector_name) combinations concurrently.
      */
     async getCanonicalPredicates(
         predicateNames: string[],
         limit: number = 5,
         threshold: number = 0.7
     ): Promise<QueryResult[]> {
-        await this.ensureInitialized();
         if (!predicateNames.length) return [];
-
-        const results: QueryResult[] = [];
         const embeddings = await this.getEmbeddings(predicateNames);
-        const specs = await this.loadRegistrySpecs();
-        const spec = specs["predicate_registry"];
+        return this.queryRegistryParallel("predicate_registry", predicateNames, limit, threshold, embeddings);
+    }
 
+    /**
+     * Search evidence registry with hybrid dense + sparse (RRF fusion).
+     *
+     * Language variants (_en, _th) are queried concurrently for each query text.
+     * Deduplicates across languages by point ID (keeps best score).
+     */
+    async searchEvidence(
+        queryTexts: string[],
+        limit: number = 5,
+        threshold: number = 0.7
+    ): Promise<EvidenceResult[]> {
+        await this.ensureInitialized();
+        if (!queryTexts.length) return [];
+
+        const specs = await this.loadRegistrySpecs();
+        const spec = specs["evidence_registry"];
         if (!spec) {
-            console.warn("Warning: predicate_registry spec not found");
+            console.warn("Warning: evidence_registry spec not found");
             return [];
         }
+        const collection = spec.collectionName;
+        const populated = spec.vectorNames.filter(v => v.endsWith("_en") || v.endsWith("_th"));
+        const embeddings = await this.getEvidenceEmbeddings(queryTexts);
 
-        for (let i = 0; i < predicateNames.length; i++) {
-            const predicateName = predicateNames[i];
-            const embedding = embeddings[i];
-
-            try {
-                const seen: Record<string, number> = {};
-                const pointsById: Record<string, any> = {};
-
-                for (const vectorName of spec.vectorNames) {
-                    const searchResults = await this.client!.query(spec.collectionName, {
-                        query: embedding,
-                        using: vectorName,
-                        limit,
-                        with_payload: true,
-                    });
-
-                    for (const point of searchResults.points || []) {
-                        if (point.score >= threshold) {
-                            const cid = (point.payload?.canonical_id as string) || String(point.id);
-                            if (!(cid in seen) || point.score > seen[cid]) {
-                                seen[cid] = point.score;
-                                pointsById[cid] = point;
-                            }
-                        }
-                    }
-                }
-
-                for (const point of Object.values(pointsById)) {
-                    results.push({
-                        query: predicateName,
-                        canonical_id: (point.payload?.canonical_id as string) || String(point.id),
-                        name: (point.payload?.name as string) || "",
-                        score: point.score,
-                        metadata: point.payload as Record<string, any>,
-                    });
-                }
-            } catch (e) {
-                console.warn(`Warning: Failed to query predicate '${predicateName}': ${e}`);
+        // Build all (queryText, embedding, denseName) tasks
+        interface SearchTask {
+            queryText: string;
+            embedding: number[];
+            denseName: string;
+        }
+        const tasks: SearchTask[] = [];
+        for (let i = 0; i < queryTexts.length; i++) {
+            for (const denseName of populated) {
+                tasks.push({ queryText: queryTexts[i], embedding: embeddings[i], denseName });
             }
         }
 
+        // Run all language searches concurrently
+        const taskResults = await Promise.all(
+            tasks.map(async (task) => {
+                try {
+                    // Dense-only search (sparse vectors require additional setup)
+                    const searchResults = await this.client!.query(collection, {
+                        query: task.embedding,
+                        using: task.denseName,
+                        limit,
+                        with_payload: true,
+                    });
+                    return { queryText: task.queryText, points: searchResults.points || [] };
+                } catch (e) {
+                    console.warn(`Warning: Evidence search failed for '${task.queryText}': ${e}`);
+                    return null;
+                }
+            })
+        );
+
+        // Deduplicate across languages per query text
+        const resultsMap: Record<string, { seen: Record<string, number>; pointsById: Record<string, any> }> = {};
+        for (const result of taskResults) {
+            if (!result) continue;
+            const { queryText, points } = result;
+            if (!resultsMap[queryText]) {
+                resultsMap[queryText] = { seen: {}, pointsById: {} };
+            }
+            const entry = resultsMap[queryText];
+            for (const point of points) {
+                if (point.score >= threshold) {
+                    const pid = String(point.id);
+                    if (!(pid in entry.seen) || point.score > entry.seen[pid]) {
+                        entry.seen[pid] = point.score;
+                        entry.pointsById[pid] = point;
+                    }
+                }
+            }
+        }
+
+        const results: EvidenceResult[] = [];
+        for (const [queryText, entry] of Object.entries(resultsMap)) {
+            for (const point of Object.values(entry.pointsById)) {
+                results.push({
+                    query: queryText,
+                    score: point.score,
+                    entities: point.payload?.entities || [],
+                    predicates: point.payload?.predicates || [],
+                    evidence_quote: point.payload?.evidence_quote || "",
+                    evidence_quote_en: point.payload?.evidence_quote_en || "",
+                    community_id: point.payload?.community_id || null,
+                });
+            }
+        }
         return results;
     }
 
@@ -754,7 +856,9 @@ export const getEntitiesByLabels = tool(
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Export manager class for direct usage / testing
+// Export manager class and singleton accessor for direct usage / testing
 // ─────────────────────────────────────────────────────────────────────────────
 
+export { getManager };
+export type { EvidenceResult };
 export default QdrantToolsManager;

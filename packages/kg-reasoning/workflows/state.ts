@@ -38,16 +38,27 @@ export interface MultiAgentState {
     llmModelOrchestrator: string; // Model for orchestrator
     llmModelWorker: string; // Model for workers
     llmModelSynthesizer: string; // Model for synthesizer
-    
+
     // ===== Qdrant Configuration =====
     qdrantUrl?: string;
     qdrantApiKey?: string;
-    
+
     // ===== Neo4j Configuration =====
     neo4jUri?: string;
     neo4jUser?: string;
     neo4jPassword?: string;
-    
+
+    // ===== PreProcessor Outputs =====
+    preprocessor_entity_ids: string[];
+    preprocessor_predicate_ids: string[];
+    preprocessor_community_ids: string[];
+    preprocessor_entity_details: Record<string, any>;
+    preprocessor_predicate_details: Record<string, any>;
+    preprocessor_query_type: string;
+    preprocessor_needs_pathing: boolean;
+    preprocessor_needs_community: boolean;
+    preprocessor_expanded_query: string;
+
     // ===== Orchestrator Outputs =====
     entitiesFound: string[]; // List of canonical entity IDs
     predicatesFound: string[]; // List of canonical predicate IDs
@@ -128,14 +139,25 @@ export function createInitialState(params: {
         llmModelOrchestrator: params.llmModelOrchestrator || "gpt-4",
         llmModelWorker: params.llmModelWorker || "gpt-4",
         llmModelSynthesizer: params.llmModelSynthesizer || "gpt-4",
-        
+
         // Configuration
         qdrantUrl: params.qdrantUrl,
         qdrantApiKey: params.qdrantApiKey,
         neo4jUri: params.neo4jUri,
         neo4jUser: params.neo4jUser,
         neo4jPassword: params.neo4jPassword,
-        
+
+        // PreProcessor outputs
+        preprocessor_entity_ids: [],
+        preprocessor_predicate_ids: [],
+        preprocessor_community_ids: [],
+        preprocessor_entity_details: {},
+        preprocessor_predicate_details: {},
+        preprocessor_query_type: "general",
+        preprocessor_needs_pathing: false,
+        preprocessor_needs_community: false,
+        preprocessor_expanded_query: "",
+
         // Initialize outputs
         entitiesFound: [],
         predicatesFound: [],
@@ -167,7 +189,7 @@ export function createInitialState(params: {
 
 /**
  * Update state with orchestrator results.
- * 
+ *
  * @param state - Current state
  * @param orchestratorOutput - Output from orchestrator agent
  * @returns Updated state
@@ -185,6 +207,32 @@ export function updateStateFromOrchestrator(
         orchestratorRawOutput: orchestratorOutput.rawOutput || "",
         resolutionMethod: orchestratorOutput.resolutionMethod || "unknown",
         currentStep: "orchestrator_complete",
+    };
+}
+
+/**
+ * Update state with pre-processor results.
+ *
+ * @param state - Current state
+ * @param preprocessorOutput - Output from PreProcessor.run()
+ * @returns Updated state
+ */
+export function updateStateFromPreprocessor(
+    state: MultiAgentState,
+    preprocessorOutput: Record<string, any>
+): MultiAgentState {
+    return {
+        ...state,
+        preprocessor_entity_ids: preprocessorOutput.entity_ids || [],
+        preprocessor_predicate_ids: preprocessorOutput.predicate_ids || [],
+        preprocessor_community_ids: preprocessorOutput.community_ids || [],
+        preprocessor_entity_details: preprocessorOutput.entity_details || {},
+        preprocessor_predicate_details: preprocessorOutput.predicate_details || {},
+        preprocessor_query_type: preprocessorOutput.query_type || "general",
+        preprocessor_needs_pathing: preprocessorOutput.needs_pathing || false,
+        preprocessor_needs_community: preprocessorOutput.needs_community || false,
+        preprocessor_expanded_query: preprocessorOutput.expanded_query || "",
+        currentStep: "preprocessor_complete",
     };
 }
 

@@ -8,7 +8,7 @@
 import { getReasoningLLM } from "../utils/model-setup";
 import { ChatOpenAI } from "@langchain/openai";
 import { createAgent } from "langchain";
-import { HumanMessage, AIMessage, BaseMessage, SystemMessage } from "@langchain/core/messages";
+import { HumanMessage, AIMessage, BaseMessage } from "@langchain/core/messages";
 import { readQueryResults, listQueryResults } from "./tools/markdown-tools";
 
 const SYNTHESIZER_SYSTEM_PROMPT = `You are a Knowledge Answer Synthesizer. Your job is to read raw query results from a knowledge graph and produce a clear, natural-language answer to the user's question.
