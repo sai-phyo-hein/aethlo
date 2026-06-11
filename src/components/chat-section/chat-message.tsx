@@ -1,6 +1,6 @@
 import { Message, ThinkingStep } from "./index";
 import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 
 interface ChatMessageProps {
   message: Message;
@@ -24,6 +24,7 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
   const getNodeLabel = (stepName: string) => {
     // Capitalize and format node names
     const labels: Record<string, string> = {
+      preprocessor: "🔍 Preprocessor",
       orchestrator: "🎯 Orchestrator",
       workers: "⚙️  Workers",
       synthesizer: "📝 Synthesizer",
@@ -59,6 +60,13 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
 export const ChatMessage = ({ message }: ChatMessageProps) => {
   const isUser = message.role === "user";
   const [isThinkingExpanded, setIsThinkingExpanded] = useState(true); // Auto-expand for streaming
+
+  // Auto-collapse thinking block when the final answer arrives
+  useEffect(() => {
+    if (message.content && message.content !== "Processing...") {
+      setIsThinkingExpanded(false);
+    }
+  }, [message.content]);
 
   return (
     <div className={`flex gap-4 ${isUser ? "justify-end" : "justify-start"}`}>

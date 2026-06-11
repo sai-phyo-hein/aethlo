@@ -3,21 +3,32 @@ import { SecretsManagerClient, GetSecretValueCommand } from "@aws-sdk/client-sec
 import { OpenAI } from "openai";
 
 const secretsClient = new SecretsManagerClient({ region: "ap-southeast-1" });
-let cachedSecrets: Record<string, string> = {};
 
-// Module-level client caches — avoids re-creating HTTP connection pools per call.
+// Per-invocation secret cache — cleared at the start of each Lambda invocation.
+// Avoids stale keys when secrets are rotated while the container stays warm.
+let _invocationSecrets: Record<string, string> = {};
+
+// Module-level client caches keyed by `${provider}:${keyHash}:${model}`.
+// The keyHash component ensures clients are recreated when secrets rotate.
 const _embeddingClientCache: Record<string, OpenAI> = {};
 const _reasoningLLMCache: Record<string, ChatOpenAI> = {};
 
+/**
+ * Clear per-invocation caches. Called once at the top of the Lambda handler.
+ */
+export function resetInvocationCache(): void {
+    _invocationSecrets = {};
+}
+
 export async function fetchSecret(secretName: string): Promise<string> {
-    if (cachedSecrets[secretName]) {
-        console.log(`[Secrets Manager] Using cached secret: ${secretName}`);
-        return Promise.resolve(cachedSecrets[secretName]);
+    if (_invocationSecrets[secretName]) {
+        console.log(`[Secrets Manager] Using invocation-cached secret: ${secretName}`);
+        return _invocationSecrets[secretName];
     }
 
     console.log(`[Secrets Manager] Fetching secret: /amplify/secrets/${secretName}`);
     const command = new GetSecretValueCommand({ SecretId: `/amplify/secrets/${secretName}` });
-    
+
     try {
         const response = await secretsClient.send(command);
 
@@ -27,7 +38,7 @@ export async function fetchSecret(secretName: string): Promise<string> {
         }
 
         console.log(`[Secrets Manager] ✓ Secret retrieved successfully: ${secretName}`);
-        cachedSecrets[secretName] = response.SecretString;
+        _invocationSecrets[secretName] = response.SecretString;
         return response.SecretString;
     } catch (error) {
         console.error(`[Secrets Manager] ❌ Failed to fetch secret ${secretName}:`, error);
@@ -50,36 +61,28 @@ const PROVIDER_BASE_URLS: Record<string, string> = {
 }
 
 export async function getReasoningLLM(llmProvider: string, llmModel: string, temperature: number = 0.1) {
-    // Check cache first — avoids re-creating HTTP connection pools per call.
-    const cacheKey = `${llmProvider}:${llmModel}:${temperature}`;
-    if (cacheKey in _reasoningLLMCache) {
-        console.log("[Model Setup] ✓ Returning cached ChatOpenAI instance for", cacheKey);
-        return _reasoningLLMCache[cacheKey];
-    }
-
-    console.log("[Model Setup] ── Configuration ──────────────────────────");
-    console.log("[Model Setup] Provider:", llmProvider);
-    console.log("[Model Setup] Model:", llmModel);
-    console.log("[Model Setup] Temperature:", temperature);
 
     const apiKeyEnvVar: string = PROVIDER_API_KEY_ENV_VARS[llmProvider];
     if (!apiKeyEnvVar) {
         console.error("[Model Setup] ❌ Unsupported LLM provider:", llmProvider);
         throw new Error(`Unsupported LLM provider: ${llmProvider}`);
     }
-    console.log("[Model Setup] API Key Secret Name:", apiKeyEnvVar);
 
     const baseUrl = PROVIDER_BASE_URLS[llmProvider];
     if (!baseUrl) {
         console.error("[Model Setup] ❌ Base URL not defined for provider:", llmProvider);
         throw new Error(`Base URL not defined for provider: ${llmProvider}`);
     }
-    console.log("[Model Setup] Base URL:", baseUrl);
 
-    console.log("[Model Setup] Fetching API key from AWS Secrets Manager...");
     const apiKey = await fetchSecret(apiKeyEnvVar);
-    console.log("[Model Setup] ✓ API key retrieved successfully from Secrets Manager");
-    console.log("[Model Setup] API key length:", apiKey.length, "characters");
+
+    // Include a key fingerprint in the cache key so clients are recreated
+    // when the secret rotates between invocations.
+    const keyHash = apiKey.slice(-6);
+    const cacheKey = `${llmProvider}:${llmModel}:${temperature}:${keyHash}`;
+    if (cacheKey in _reasoningLLMCache) {
+        return _reasoningLLMCache[cacheKey];
+    }
 
     const kwargs: any = {
         model: llmModel,
@@ -92,20 +95,12 @@ export async function getReasoningLLM(llmProvider: string, llmModel: string, tem
         maxRetries: 2, // Retry failed requests up to 2 times
     };
 
-    console.log("[Model Setup] Creating ChatOpenAI instance...");
     const llm = new ChatOpenAI(kwargs);
-    console.log("[Model Setup] ✓ ChatOpenAI instance created successfully");
 
     // Add callbacks to log requests/responses for debugging
     llm.callbacks = [{
         handleLLMStart: async (_llm, prompts) => {
-            console.log("[LLM Request] Making request to", baseUrl);
-            console.log("[LLM Request] Model:", llmModel);
             console.log("[LLM Request] Prompt count:", prompts.length);
-            if (prompts.length > 0) {
-                const firstPrompt = JSON.stringify(prompts[0]).substring(0, 500);
-                console.log("[LLM Request] First prompt preview:", firstPrompt);
-            }
         },
         handleLLMEnd: async (output) => {
             console.log("[LLM Response] ✓ Request completed successfully");
@@ -120,7 +115,6 @@ export async function getReasoningLLM(llmProvider: string, llmModel: string, tem
 
     // Cache the instance
     _reasoningLLMCache[cacheKey] = llm;
-    console.log("[Model Setup] ────────────────────────────────────────────");
 
     return llm;
 }
@@ -128,11 +122,9 @@ export async function getReasoningLLM(llmProvider: string, llmModel: string, tem
 
 export async function getEmbeddingClient() {
     // Return a cached OpenAI-compatible client for the active Embedding provider.
-    // Client is cached by provider so the HTTP connection pool is reused.
-    const provider = process.env.EMBEDDING_PROVIDER || "openai";
-    if (provider in _embeddingClientCache) {
-        return _embeddingClientCache[provider];
-    }
+    // Client is cached by provider+keyHash so the connection pool is reused
+    // within an invocation, but clients are recreated when secrets rotate.
+    const provider = process.env.EMBEDDING_PROVIDER || process.env.REASONING_PROVIDER || "openai";
 
     const apiKeyEnvVar: string = PROVIDER_API_KEY_ENV_VARS[provider];
     if (!apiKeyEnvVar) {
@@ -144,14 +136,16 @@ export async function getEmbeddingClient() {
     }
     const apiKey = await fetchSecret(apiKeyEnvVar);
 
-    const kwargs: any = {
-        apiKey,
-        configuration: {
-            baseURL: baseUrl
-        }
-    };
+    const keyHash = apiKey.slice(-6);
+    const cacheKey = `${provider}:${keyHash}`;
+    if (cacheKey in _embeddingClientCache) {
+        return _embeddingClientCache[cacheKey];
+    }
 
-    const client = new OpenAI(kwargs);
-    _embeddingClientCache[provider] = client;
+    const client = new OpenAI({
+        apiKey,
+        baseURL: baseUrl,
+    });
+    _embeddingClientCache[cacheKey] = client;
     return client;
 }

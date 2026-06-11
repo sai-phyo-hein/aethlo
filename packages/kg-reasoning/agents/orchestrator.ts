@@ -238,18 +238,8 @@ export class OrchestratorAgent {
    */
   async initialize(): Promise<void> {
     try {
-      console.log("[Orchestrator Init] Starting initialization...");
-      console.log("[Orchestrator Init] Provider:", this.llmProvider);
-      console.log("[Orchestrator Init] Model:", this.llmModel);
-      console.log("[Orchestrator Init] Temperature:", this.temperature);
       
       this.llm = await getReasoningLLM(this.llmProvider, this.llmModel, this.temperature);
-      
-      // Log LLM configuration details
-      console.log("[Orchestrator Init] LLM initialized successfully");
-      console.log("[Orchestrator Init] LLM baseURL:", (this.llm as any).client?.baseURL || (this.llm as any).clientConfig?.baseURL || "unknown");
-      console.log("[Orchestrator Init] LLM model name:", (this.llm as any).modelName || this.llmModel);
-      console.log("[Orchestrator Init] API key source: AWS Secrets Manager");
 
       // Setup tools
       this.tools = [
@@ -263,26 +253,12 @@ export class OrchestratorAgent {
         getCommunitiesFromRelationshipsTool,
       ];
       
-      console.log("[Orchestrator Init] Tools configured:", this.tools.length, "tools");
-      
-      // Log tool names and schemas for debugging
-      console.log("[Orchestrator Init] Tool names:", this.tools.map(t => t.name || t.func?.name || "unknown").join(", "));
-      
       // Check if tools have proper structure
       for (const tool of this.tools) {
         if (!tool.name) {
           console.warn("[Orchestrator Init] Warning: Tool missing name:", tool);
         }
-        if (tool.schema) {
-          const schemaSize = JSON.stringify(tool.schema).length;
-          console.log(`[Orchestrator Init] Tool "${tool.name}" schema size: ${schemaSize} bytes`);
-        }
       }
-
-      // Create agent using LangChain's createAgent (runs on LangGraph)
-      console.log("[Orchestrator Init] Creating agent...");
-      console.log("[Orchestrator Init] System prompt will be added to messages");
-      console.log("[Orchestrator Init] System prompt length:", ORCHESTRATOR_SYSTEM_PROMPT.length, "characters");
       
       this.agent = createAgent({
         model: this.llm,
@@ -290,7 +266,6 @@ export class OrchestratorAgent {
         systemPrompt: ORCHESTRATOR_SYSTEM_PROMPT,
       });
       
-      console.log("[Orchestrator Init] Agent created successfully");
     } catch (error) {
       console.error("[Orchestrator Init] Failed to initialize OrchestratorAgent:", error);
       console.error("[Orchestrator Init] Error details:", JSON.stringify(error, null, 2));
@@ -636,7 +611,14 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
       entitiesFound: plan.entities_found || plan.entitiesFound || [],
       predicatesFound: plan.predicates_found || plan.predicatesFound || [],
       communitiesIdentified: plan.communities_identified || plan.communitiesIdentified || [],
-      strategies: plan.strategies || [],
+      strategies: (plan.strategies || []).map((s: any) => ({
+        name: s.name,
+        description: s.description,
+        approach: s.approach,
+        canonicalIds: s.canonicalIds || s.canonical_ids || { entities: [], predicates: [] },
+        communityIds: s.communityIds || s.community_ids || [],
+        parameters: s.parameters || {},
+      })),
       resolutionMethod: plan.resolution_method || plan.resolutionMethod,
       rawOutput: plan.raw_output || plan.rawOutput,
       userQuery: plan.user_query || plan.userQuery,

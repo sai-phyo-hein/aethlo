@@ -1,5 +1,6 @@
 import { Context } from "aws-lambda";
 import { runMultiAgentWorkflow } from "./workflows/multi-agent-workflow";
+import { resetInvocationCache } from "./utils/model-setup";
 
 
 interface CallerEvent {
@@ -23,6 +24,10 @@ declare const awslambda: {
 // @ts-ignore - awslambda is provided by the AWS runtime
 export const handler = awslambda.streamifyResponse(
     async (event: CallerEvent, responseStream: HttpResponseStream, _context: Context) => {
+        // Clear per-invocation secret cache so each request fetches fresh keys
+        // from AWS Secrets Manager (clients are still reused if key unchanged).
+        resetInvocationCache();
+
         const body = event.isBase64Encoded
             ? JSON.parse(Buffer.from(event.body, "base64").toString("utf-8"))
             : typeof event.body === "string" ? JSON.parse(event.body) : event.body;

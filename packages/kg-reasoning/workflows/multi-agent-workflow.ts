@@ -342,19 +342,11 @@ export async function orchestratorNode(
         }
 
         // Log orchestrator completion summary
-        console.log(`\n✅ Orchestrator complete:`);
-        console.log(`   - Entities found: ${finalState.entitiesFound.length}`);
-        console.log(`   - Predicates found: ${finalState.predicatesFound.length}`);
-        console.log(`   - Communities identified: ${finalState.communitiesIdentified.length}`);
-        console.log(`   - Resolution method: ${finalState.resolutionMethod || "unknown"}`);
-        console.log(`   - Strategies planned: ${finalState.strategies.length}`);
-        console.log(`   - Tool errors encountered: ${toolErrors.length}`);
+        console.log(`\n✅ Orchestrator complete: Entities=${finalState.entitiesFound.length}, Predicates=${finalState.predicatesFound.length}, Communities=${finalState.communitiesIdentified.length}, Resolution=${finalState.resolutionMethod || "unknown"}, Strategies=${finalState.strategies.length}, ToolErrors=${toolErrors.length}`);
 
         // Log each strategy
         if (finalState.strategies.length > 0) {
-            finalState.strategies.forEach((strategy, index) => {
-                console.log(`   ${index + 1}. ${strategy.name}`);
-            });
+            finalState.strategies.forEach((strategy, index) => console.log(`   ${index + 1}. ${strategy.name}`));
         }
 
         // Stream completion
@@ -487,9 +479,7 @@ export async function workersNode(
                     updatedState.userQuery,
                     updatedState.requestId
                 );
-                
-                console.log(`   [Worker ${index + 1}] ✅ Complete: ${result.status}`);
-                
+                                
                 return result;
                 
             } catch (workerError) {

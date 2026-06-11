@@ -148,13 +148,7 @@ export const ChatInterface = () => {
                   };
 
                 case "processing":
-                  return {
-                    ...msg,
-                    thinkingSteps: [
-                      ...(msg.thinkingSteps || []),
-                      { step: "processing", message: "Processing...", timestamp: new Date(), status: "running" },
-                    ],
-                  };
+                  return msg;
 
                 case "response":
                   return {

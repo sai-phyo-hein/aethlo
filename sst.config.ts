@@ -19,10 +19,12 @@ export default $config({
       timeout: "3 minutes",
       environment: {
         REASONING_PROVIDER: "openrouter",
-        ORCHESTRATOR_MODEL: "anthropic/claude-3-haiku",
-        WORKER_MODEL: "anthropic/claude-3-haiku",
-        SYNTHESIZER_MODEL: "anthropic/claude-3-haiku",
+        EMBEDDING_PROVIDER: "openrouter",
+        ORCHESTRATOR_MODEL: "anthropic/claude-haiku-4.5",
+        WORKER_MODEL: "anthropic/claude-haiku-4.5",
+        SYNTHESIZER_MODEL: "anthropic/claude-haiku-4.5",
         OPENAI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
+        EVIDENCE_EMBEDDING_MODEL: "openai/text-embedding-3-large",
       },
       permissions: [
         {

@@ -11,10 +11,15 @@
 
 import { tool } from "@langchain/core/tools";
 import { z } from "zod";
-import path from "path";
-import { promises as fs } from "fs";
 import { QdrantClient } from "@qdrant/js-client-rest";
 import { getEmbeddingClient, fetchSecret } from "@utils/model-setup";
+
+// Static imports — esbuild inlines these, no filesystem path issues in Lambda
+import entityRegistrySpec from "../../registry-info/entity_registry.json";
+import predicateRegistrySpec from "../../registry-info/predicate_registry.json";
+import metadataRegistrySpec from "../../registry-info/metadata_registry.json";
+import labelRegistrySpec from "../../registry-info/label_registry.json";
+import evidenceRegistrySpec from "../../registry-info/evidence_registry.json";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -76,7 +81,6 @@ interface EvidenceResult {
 class QdrantToolsManager {
     qdrantUrl?: string;
     qdrantApiKey?: string;
-    registryInfoDir: string;
     client: QdrantClient | null = null;
     registrySpecs: RegistrySpecs | null = null;
     private initialized: boolean = false;
@@ -85,10 +89,6 @@ class QdrantToolsManager {
     constructor(qdrantUrl?: string, qdrantApiKey?: string) {
         this.qdrantUrl = qdrantUrl;
         this.qdrantApiKey = qdrantApiKey;
-
-        // Navigate up from packages/kg-reasoning/agents/tools/ to project root
-        this.registryInfoDir = path.join(__dirname, "..", "..", "..", "..", "..", "registry_info");
-        // Client will be initialized lazily on first use
     }
 
     /**
@@ -132,32 +132,25 @@ class QdrantToolsManager {
         if (this.registrySpecs) return this.registrySpecs;
 
         const specs: RegistrySpecs = {};
-        const registryKeys = [
-            "entity_registry",
-            "predicate_registry",
-            "metadata_registry",
-            "label_registry",
+        const entries: [string, any][] = [
+            ["entity_registry", entityRegistrySpec],
+            ["predicate_registry", predicateRegistrySpec],
+            ["metadata_registry", metadataRegistrySpec],
+            ["label_registry", labelRegistrySpec],
+            ["evidence_registry", evidenceRegistrySpec],
         ];
 
-        for (const registryKey of registryKeys) {
-            try {
-                const specFile = path.join(this.registryInfoDir, `${registryKey}.json`);
-                const txt = await fs.readFile(specFile, "utf8");
-                const data = JSON.parse(txt);
+        for (const [key, data] of entries) {
+            const vectorNames = [
+                data.vector_name,
+                data.vector_name_en,
+                data.vector_name_th,
+            ].filter((v): v is string => typeof v === "string");
 
-                const vectorNames = [
-                    data.vector_name,
-                    data.vector_name_en,
-                    data.vector_name_th,
-                ].filter((v): v is string => typeof v === "string");
-
-                specs[registryKey] = {
-                    collectionName: data.collection_name,
-                    vectorNames,
-                };
-            } catch {
-                // ignore missing registries
-            }
+            specs[key] = {
+                collectionName: data.collection_name,
+                vectorNames,
+            };
         }
 
         this.registrySpecs = specs;
