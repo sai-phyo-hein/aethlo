@@ -29,9 +29,12 @@ export interface SessionMeta {
 
 const CORS_HEADERS = {
     "Content-Type": "application/json",
-    // SST's Function URL already enables CORS by default (url: true); this is
-    // belt-and-suspenders so the header is present on the JSON body too.
-    "Access-Control-Allow-Origin": "*",
+    // Do NOT add Access-Control-Allow-Origin here. The Function URL layer
+    // (url: true) already emits it on every response (plus Allow-Headers and
+    // Allow-Methods). Setting it in the handler too makes the header appear
+    // twice ("*, *") on the actual response and browsers reject the whole
+    // response. Verified live: OPTIONS is clean (the layer short-circuits it),
+    // but POST carried two access-control-allow-origin:* lines before this fix.
 };
 
 function json(statusCode: number, payload: unknown) {
