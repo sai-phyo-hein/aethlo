@@ -1,4 +1,7 @@
 import { Context } from "aws-lambda";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { randomUUID } from "node:crypto";
 import { runMultiAgentWorkflow } from "./workflows/multi-agent-workflow";
 import { resetInvocationCache } from "./utils/model-setup";
 
@@ -21,6 +24,29 @@ declare const awslambda: {
     };
 };
 
+// DynamoDB client for persisting chat turns. SST externalizes @aws-sdk/*, so
+// the Lambda Node 20 runtime supplies these at runtime; the devDependency only
+// provides types at build time. Reused across warm invocations.
+const ddbDocClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+
+/**
+ * Persist one chat turn to the ChatMessages table. Non-fatal by design: a
+ * missing table name or a write error must never break the streamed answer.
+ */
+async function persistChatTurn(item: Record<string, unknown>): Promise<void> {
+    const tableName = process.env.CHAT_TABLE_NAME;
+    if (!tableName) {
+        console.warn("[ChatStore] CHAT_TABLE_NAME not set; skipping chat-turn persist");
+        return;
+    }
+    try {
+        await ddbDocClient.send(new PutCommand({ TableName: tableName, Item: item }));
+        console.log(`[ChatStore] Persisted chat turn (session ${item.chatSessionId})`);
+    } catch (e) {
+        console.error("[ChatStore] Failed to persist chat turn:", e);
+    }
+}
+
 // @ts-ignore - awslambda is provided by the AWS runtime
 export const handler = awslambda.streamifyResponse(
     async (event: CallerEvent, responseStream: HttpResponseStream, _context: Context) => {
@@ -34,6 +60,10 @@ export const handler = awslambda.streamifyResponse(
 
         const requestId = body?.request_id || undefined;
         const userMessage = body?.message || "Hello";
+        const chatHistory = Array.isArray(body?.history) ? body.history : [];
+        // Stable across turns when the client sends it; fallback keeps the
+        // write working for callers that don't.
+        const chatSessionId = body?.chatSessionId || randomUUID();
 
         const metadata = {
             statusCode: 200,
@@ -80,6 +110,7 @@ export const handler = awslambda.streamifyResponse(
             const finalState = await runMultiAgentWorkflow({
                 userQuery: userMessage,
                 requestId: requestId,
+                chatHistory: chatHistory,
                 llmProvider: llmProvider,
                 llmModelOrchestrator: orchestratorModel,
                 llmModelWorker: workerModel,
@@ -132,6 +163,19 @@ export const handler = awslambda.streamifyResponse(
                     fullState: finalState
                 }
             }) + "\n");
+
+            // Persist the turn to DynamoDB (best-effort). Done after the final
+            // response so a DB issue never blocks the answer. Persisted even
+            // when the workflow hit an error — the turn is still worth logging.
+            await persistChatTurn({
+                chatSessionId,
+                chatTime: new Date().toISOString(),
+                userInput: userMessage,
+                evidence: finalState.preprocessor_evidence_ids || [],
+                filteredEntities: finalState.preprocessor_entity_details || {},
+                filteredPredicates: finalState.preprocessor_predicate_details || {},
+                aiAnswer: finalState.finalAnswer || "",
+            });
 
         } catch (error) {
             responseStream.write(JSON.stringify({ 

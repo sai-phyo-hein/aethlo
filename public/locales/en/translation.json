@@ -1,0 +1,21 @@
+{
+  "sidebar": {
+    "chats": "Chats",
+    "newChat": "New Chat"
+  },
+  "chat": {
+    "greeting": "Hello! How can I help you today?",
+    "greetingShort": "How can I help you today?",
+    "startConversation": "Start a conversation by typing a message below.",
+    "processing": "Processing...",
+    "input": {
+      "placeholder": "Type your message...",
+      "hint": "Press Enter to send, Shift+Enter for new line"
+    }
+  },
+  "language": {
+    "label": "Language",
+    "english": "English",
+    "thai": "Thai"
+  }
+}

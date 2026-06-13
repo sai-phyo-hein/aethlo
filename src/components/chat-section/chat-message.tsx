@@ -1,6 +1,10 @@
 import { Message, ThinkingStep } from "./index";
 import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2 } from "lucide-react";
 import { useState, useEffect } from "react";
+import { useTranslation } from "react-i18next";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkBreaks from "remark-breaks";
 
 interface ChatMessageProps {
   message: Message;
@@ -58,15 +62,16 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
 };
 
 export const ChatMessage = ({ message }: ChatMessageProps) => {
+  const { t } = useTranslation();
   const isUser = message.role === "user";
   const [isThinkingExpanded, setIsThinkingExpanded] = useState(true); // Auto-expand for streaming
 
   // Auto-collapse thinking block when the final answer arrives
   useEffect(() => {
-    if (message.content && message.content !== "Processing...") {
+    if (message.content && message.content !== t("chat.processing")) {
       setIsThinkingExpanded(false);
     }
-  }, [message.content]);
+  }, [message.content, t]);
 
   return (
     <div className={`flex gap-4 ${isUser ? "justify-end" : "justify-start"}`}>
@@ -121,9 +126,9 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
               : "bg-zinc-100 text-zinc-900 dark:bg-zinc-800 dark:text-zinc-100"
           }`}
         >
-          <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-            {message.content}
-          </p>
+          <div className="text-sm leading-relaxed break-words chat-markdown">
+            <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>{message.content}</ReactMarkdown>
+          </div>
         </div>
         <span className="text-xs mt-1 px-2 text-zinc-500">
           {message.timestamp.toLocaleTimeString([], {

@@ -11,6 +11,15 @@ declare module "sst" {
       "type": "sst.aws.Function"
       "url": string
     }
+    "ChatHistory": {
+      "name": string
+      "type": "sst.aws.Function"
+      "url": string
+    }
+    "ChatMessages": {
+      "name": string
+      "type": "sst.aws.Dynamo"
+    }
   }
 }
 

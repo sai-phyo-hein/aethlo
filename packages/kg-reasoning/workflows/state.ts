@@ -4,6 +4,15 @@
  * Defines the shared state structure used across orchestrator, worker, and synthesizer agents.
  */
 
+/**
+ * A single prior conversation turn, sent compact from the client.
+ * Used to resolve cross-turn references ("it", "that", "the above").
+ */
+export interface ChatTurn {
+    role: "user" | "assistant";
+    content: string;
+}
+
 export interface Strategy {
     name: string;
     description: string;
@@ -34,6 +43,7 @@ export interface MultiAgentState {
     // ===== User Input =====
     userQuery: string; // Original user question
     requestId?: string; // Request ID for file isolation (used for /tmp/{requestId}/ paths)
+    chatHistory?: ChatTurn[]; // Compact prior turns (for resolving cross-turn references)
     llmProvider: string; // LLM provider (e.g., "openai")
     llmModelOrchestrator: string; // Model for orchestrator
     llmModelWorker: string; // Model for workers
@@ -54,6 +64,7 @@ export interface MultiAgentState {
     preprocessor_community_ids: string[];
     preprocessor_entity_details: Record<string, any>;
     preprocessor_predicate_details: Record<string, any>;
+    preprocessor_evidence_ids: string[];
     preprocessor_query_type: string;
     preprocessor_needs_pathing: boolean;
     preprocessor_needs_community: boolean;
@@ -121,6 +132,7 @@ export interface OrchestratorResult {
 export function createInitialState(params: {
     userQuery: string;
     requestId?: string;
+    chatHistory?: ChatTurn[];
     llmProvider?: string;
     llmModelOrchestrator?: string;
     llmModelWorker?: string;
@@ -135,6 +147,7 @@ export function createInitialState(params: {
         // User input
         userQuery: params.userQuery,
         requestId: params.requestId,
+        chatHistory: params.chatHistory,
         llmProvider: params.llmProvider || "openai",
         llmModelOrchestrator: params.llmModelOrchestrator || "gpt-4",
         llmModelWorker: params.llmModelWorker || "gpt-4",
@@ -153,6 +166,7 @@ export function createInitialState(params: {
         preprocessor_community_ids: [],
         preprocessor_entity_details: {},
         preprocessor_predicate_details: {},
+        preprocessor_evidence_ids: [],
         preprocessor_query_type: "general",
         preprocessor_needs_pathing: false,
         preprocessor_needs_community: false,
@@ -228,6 +242,7 @@ export function updateStateFromPreprocessor(
         preprocessor_community_ids: preprocessorOutput.community_ids || [],
         preprocessor_entity_details: preprocessorOutput.entity_details || {},
         preprocessor_predicate_details: preprocessorOutput.predicate_details || {},
+        preprocessor_evidence_ids: preprocessorOutput.evidence_ids || [],
         preprocessor_query_type: preprocessorOutput.query_type || "general",
         preprocessor_needs_pathing: preprocessorOutput.needs_pathing || false,
         preprocessor_needs_community: preprocessorOutput.needs_community || false,

@@ -1,14 +1,10 @@
-import { useState } from "react";
+import { useEffect } from "react";
+import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { SessionItem } from "./session-item";
 import { NewChatButton } from "./new-chat-button";
-
-interface Session {
-  id: string;
-  title: string;
-  timestamp: string;
-}
+import { useChatStore } from "@/store/useChatStore";
 
 interface SessionBarProps {
   isCollapsed: boolean;
@@ -16,10 +12,16 @@ interface SessionBarProps {
 }
 
 export const SessionBar = ({ isCollapsed, onToggleCollapse }: SessionBarProps) => {
-  // Mock data - replace with actual data from props/context
-  const [sessions] = useState<Session[]>([]);
+  const { t } = useTranslation();
+  const sessions = useChatStore((s) => s.sessions);
+  const currentSessionId = useChatStore((s) => s.currentSessionId);
+  const selectSession = useChatStore((s) => s.selectSession);
+  const refreshSessions = useChatStore((s) => s.refreshSessions);
 
-  const [selectedSessionId, setSelectedSessionId] = useState<string>(sessions[0]?.id || "");
+  // Load the past sessions (from DynamoDB) once on mount.
+  useEffect(() => {
+    refreshSessions();
+  }, [refreshSessions]);
 
   return (
     <aside
@@ -31,7 +33,7 @@ export const SessionBar = ({ isCollapsed, onToggleCollapse }: SessionBarProps) =
       <div className="flex flex-row items-center justify-between p-3 flex-shrink-0 border-zinc-200 dark:border-zinc-800">
         {!isCollapsed && (
           <h3 className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
-            <span className="whitespace-nowrap">Chats</span>
+            <span className="whitespace-nowrap">{t("sidebar.chats")}</span>
           </h3>
         )}
         <Button
@@ -55,8 +57,8 @@ export const SessionBar = ({ isCollapsed, onToggleCollapse }: SessionBarProps) =
             <SessionItem
               key={session.id}
               session={session}
-              isSelected={selectedSessionId === session.id}
-              onSelect={setSelectedSessionId}
+              isSelected={currentSessionId === session.id}
+              onSelect={selectSession}
             />
           ))}
         </div>

@@ -1,13 +1,79 @@
 import { LAMBDA_URLS } from "../lambdaBackendUrls";
 
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
 export interface ChatRequest {
   message: string;
   requestId: string;
+  /**
+   * The active chat session id, owned by the useChatStore (set by NewChat /
+   * selecting a session in the sidebar). Groups a conversation's turns under
+   * one id in the backend's ChatMessages DynamoDB table.
+   */
+  chatSessionId: string;
+  /**
+   * Compact prior conversation (windowed + truncated), so the backend can
+   * resolve references like "it", "that", "the above" across turns.
+   * Built by buildCompactHistory in chat-section.
+   */
+  history?: ChatTurn[];
 }
 
 export interface ChatResponse {
   [key: string]: any;
 }
+
+/** Sidebar entry — a session summary (Scan + group on the backend). */
+export interface SessionMeta {
+  id: string;
+  title: string;
+  timestamp: string;
+  turnCount: number;
+}
+
+/** One persisted turn (Query result row on the backend). */
+export interface ChatTurnRow {
+  chatSessionId: string;
+  chatTime: string;
+  userInput: string;
+  aiAnswer: string;
+}
+
+/**
+ * Fetch the list of past sessions (newest first) from the ChatHistory
+ * Function URL. Non-streaming: returns parsed JSON. Empty until that URL is
+ * filled in lambdaBackendUrls after `npx sst deploy`.
+ */
+export const listChatSessions = async (): Promise<SessionMeta[]> => {
+  const res = await fetch(LAMBDA_URLS.chatHistory, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "list" }),
+  });
+  if (!res.ok) throw new Error(`listChatSessions failed: ${res.status}`);
+  const data = await res.json();
+  return Array.isArray(data?.sessions) ? data.sessions : [];
+};
+
+/**
+ * Load one session's turns (oldest first) from the ChatHistory Function URL.
+ * Non-streaming: returns parsed JSON.
+ */
+export const loadChatSession = async (
+  chatSessionId: string
+): Promise<ChatTurnRow[]> => {
+  const res = await fetch(LAMBDA_URLS.chatHistory, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "load", chatSessionId }),
+  });
+  if (!res.ok) throw new Error(`loadChatSession failed: ${res.status}`);
+  const data = await res.json();
+  return Array.isArray(data?.turns) ? data.turns : [];
+};
 
 export const callLambdaChatHandler = async (
   request: ChatRequest,

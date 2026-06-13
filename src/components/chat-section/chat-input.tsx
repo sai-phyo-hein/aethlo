@@ -1,4 +1,5 @@
 import { useState, KeyboardEvent } from "react";
+import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Send } from "lucide-react";
 import { LaserBorder } from "@/components/ui/laser-border";
@@ -9,6 +10,7 @@ interface ChatInputProps {
 }
 
 export const ChatInput = ({ onSend, disabled = false }: ChatInputProps) => {
+  const { t } = useTranslation();
   const [input, setInput] = useState("");
 
   const handleSend = () => {
@@ -44,7 +46,7 @@ export const ChatInput = ({ onSend, disabled = false }: ChatInputProps) => {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Type your message..."
+            placeholder={t("chat.input.placeholder")}
             rows={1}
             disabled={disabled}
             className="flex-1 resize-none px-4 py-1 bg-transparent focus:outline-none text-sm text-zinc-900 placeholder-zinc-400 dark:text-white dark:placeholder-zinc-500 max-h-32 overflow-y-auto disabled:opacity-50 disabled:cursor-not-allowed"
@@ -62,7 +64,7 @@ export const ChatInput = ({ onSend, disabled = false }: ChatInputProps) => {
       </LaserBorder>
 
       <p className="text-xs mt-2 text-center text-zinc-500">
-        Press Enter to send, Shift+Enter for new line
+        {t("chat.input.hint")}
       </p>
     </div>
   );

@@ -22,8 +22,30 @@ import labelRegistrySpec from "../../registry-info/label_registry.json";
 import evidenceRegistrySpec from "../../registry-info/evidence_registry.json";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Types
+// Sparse vector helpers — must match sparse_vectors.py exactly so query-time
+// token IDs are identical to index-time IDs written by triple_refiner.
 // ─────────────────────────────────────────────────────────────────────────────
+
+import { createHash } from "crypto";
+
+/**
+ * Tokenize text for sparse encoding. Covers ASCII and Thai Unicode.
+ * Mirrors: sparse_vectors.py::tokenize_sparse
+ */
+function tokenizeSparse(text: string): string[] {
+    return Array.from(text.toLowerCase().matchAll(/[\w฀-๿]+/gu), m => m[0]);
+}
+
+/**
+ * Deterministic token → stable 31-bit integer ID via SHA-256.
+ * Mirrors: sparse_vectors.py::token_to_id
+ */
+function tokenToId(token: string): number {
+    const hex = createHash("sha256").update(token, "utf8").digest("hex").slice(0, 8);
+    return parseInt(hex, 16) & 0x7fffffff;
+}
+
+
 
 interface RegistrySpec {
     collectionName: string;
@@ -65,6 +87,7 @@ interface EntityResult {
 }
 
 interface EvidenceResult {
+    id: string;
     query: string;
     score: number;
     entities: string[];
@@ -308,6 +331,8 @@ class QdrantToolsManager {
      * Search evidence registry with hybrid dense + sparse (RRF fusion).
      *
      * Language variants (_en, _th) are queried concurrently for each query text.
+     * Each language issues a hybrid prefetch (dense + sparse) fused via RRF.
+     * Falls back to dense-only if sparse vectors are unavailable.
      * Deduplicates across languages by point ID (keeps best score).
      */
     async searchEvidence(
@@ -326,6 +351,14 @@ class QdrantToolsManager {
         }
         const collection = spec.collectionName;
         const populated = spec.vectorNames.filter(v => v.endsWith("_en") || v.endsWith("_th"));
+
+        // Load sparse vector names from the evidence registry spec JSON.
+        // Expected keys: sparse_vector_name_en, sparse_vector_name_th.
+        const rawSpec = (evidenceRegistrySpec as any);
+        const sparseMap: Record<string, string> = {};
+        if (rawSpec.sparse_vector_name_en) sparseMap["_en"] = rawSpec.sparse_vector_name_en;
+        if (rawSpec.sparse_vector_name_th) sparseMap["_th"] = rawSpec.sparse_vector_name_th;
+
         const embeddings = await this.getEvidenceEmbeddings(queryTexts);
 
         // Build all (queryText, embedding, denseName) tasks
@@ -344,38 +377,99 @@ class QdrantToolsManager {
         // Run all language searches concurrently
         const taskResults = await Promise.all(
             tasks.map(async (task) => {
+                const suffix = task.denseName.endsWith("_en") ? "_en" : "_th";
+                const sparseName = sparseMap[suffix] ?? "";
+
+                // ── Attempt 1: Hybrid dense + sparse → RRF fusion ────────────
+                // Mirrors Python's _search_language: hybrid is tried first;
+                // any exception falls through to the dense-only retry below
+                // rather than being swallowed and returning null for the task.
+                if (sparseName) {
+                    try {
+                        // SHA-256 token IDs are deterministic across processes,
+                        // so the query sparse vector aligns with stored vectors
+                        // without any shared vocab coordination.
+                        const queryTokens = tokenizeSparse(task.queryText);
+                        const tf: Record<number, number> = {};
+                        for (const tok of queryTokens) {
+                            const id = tokenToId(tok);
+                            tf[id] = (tf[id] ?? 0) + 1;
+                        }
+                        const sparseIndices = Object.keys(tf).map(Number);
+                        const sparseValues  = sparseIndices.map(id => tf[id]);
+
+                        const prefetch: any[] = [
+                            { query: task.embedding, using: task.denseName, limit: limit * 4 },
+                        ];
+                        if (sparseIndices.length > 0) {
+                            prefetch.push({
+                                query: { indices: sparseIndices, values: sparseValues },
+                                using: sparseName,
+                                limit: limit * 4,
+                            });
+                        }
+                        const searchResults = await this.client!.query(collection, {
+                            prefetch,
+                            query: { fusion: "rrf" },
+                            limit,
+                            with_payload: true,
+                        });
+                        // RRF fusion scores are rank-based (typically 0.01–0.03),
+                        // not cosine similarities — skip threshold filtering so
+                        // the caller's `limit` controls result count, not an
+                        // arbitrary score floor that would drop nearly everything.
+                        return { queryText: task.queryText, points: searchResults.points || [], isRrf: true };
+                    } catch (hybridError) {
+                        // Hybrid failed (e.g. sparse index unavailable, network hiccup).
+                        // Fall through to dense-only retry — do NOT return null here.
+                        console.warn(
+                            `[Evidence] Hybrid search failed for '${task.queryText}' ` +
+                            `(${task.denseName}), retrying dense-only: ${hybridError}`
+                        );
+                    }
+                }
+
+                // ── Attempt 2: Dense-only ─────────────────────────────────────
+                // Reached when (a) no sparse name is configured, or
+                // (b) the hybrid attempt above threw an exception.
                 try {
-                    // Dense-only search (sparse vectors require additional setup)
                     const searchResults = await this.client!.query(collection, {
                         query: task.embedding,
                         using: task.denseName,
                         limit,
                         with_payload: true,
                     });
-                    return { queryText: task.queryText, points: searchResults.points || [] };
-                } catch (e) {
-                    console.warn(`Warning: Evidence search failed for '${task.queryText}': ${e}`);
+                    return { queryText: task.queryText, points: searchResults.points || [], isRrf: false };
+                } catch (denseError) {
+                    console.warn(
+                        `Warning: Evidence search failed for '${task.queryText}' ` +
+                        `(${task.denseName}): ${denseError}`
+                    );
                     return null;
                 }
             })
         );
 
-        // Deduplicate across languages per query text
+        // Deduplicate across languages per query text (keep best score per point).
+        // RRF fusion scores are rank-based (0.01–0.03) and must NOT be filtered
+        // by the caller threshold (a cosine-similarity floor). Dense-only results
+        // retain threshold filtering since their scores are cosine similarities.
         const resultsMap: Record<string, { seen: Record<string, number>; pointsById: Record<string, any> }> = {};
         for (const result of taskResults) {
             if (!result) continue;
-            const { queryText, points } = result;
+            const { queryText, points, isRrf } = result;
             if (!resultsMap[queryText]) {
                 resultsMap[queryText] = { seen: {}, pointsById: {} };
             }
             const entry = resultsMap[queryText];
             for (const point of points) {
-                if (point.score >= threshold) {
-                    const pid = String(point.id);
-                    if (!(pid in entry.seen) || point.score > entry.seen[pid]) {
-                        entry.seen[pid] = point.score;
-                        entry.pointsById[pid] = point;
-                    }
+                // Skip threshold check for RRF results — their scores are not comparable
+                // to cosine similarity; a 0.2 floor would drop nearly everything.
+                if (!isRrf && point.score < threshold) continue;
+                const pid = String(point.id);
+                if (!(pid in entry.seen) || point.score > entry.seen[pid]) {
+                    entry.seen[pid] = point.score;
+                    entry.pointsById[pid] = point;
                 }
             }
         }
@@ -384,6 +478,7 @@ class QdrantToolsManager {
         for (const [queryText, entry] of Object.entries(resultsMap)) {
             for (const point of Object.values(entry.pointsById)) {
                 results.push({
+                    id: String(point.id),
                     query: queryText,
                     score: point.score,
                     entities: point.payload?.entities || [],
@@ -844,6 +939,53 @@ export const getEntitiesByLabels = tool(
                 .number()
                 .optional()
                 .describe("Max entities to return per label (default: 50)"),
+        }),
+    }
+);
+
+/**
+ * Search evidence registry for quotes matching the query.
+ * Use this to find source evidence and their associated entities and predicates.
+ * Hybrid dense + sparse search (RRF fusion) for best keyword + semantic recall.
+ */
+export const searchEvidence = tool(
+    async (input: {
+        query_texts: string;
+        limit?: number;
+        threshold?: number;
+    }): Promise<string> => {
+        const manager = getManager();
+        const queries = input.query_texts
+            .split(",")
+            .map((q) => q.trim())
+            .filter((q) => q.length > 0);
+        const results = await manager.searchEvidence(
+            queries,
+            input.limit ?? 5,
+            input.threshold ?? 0.7
+        );
+        return JSON.stringify(results, null, 2);
+    },
+    {
+        name: "search_evidence",
+        description:
+            "Search the evidence registry for source quotes matching the query. " +
+            "Returns evidence records with entities, predicates, evidence_quote, " +
+            "evidence_quote_en, and community_id. " +
+            "Uses hybrid dense + sparse search for best recall on both semantic " +
+            "and keyword matches (e.g. village numbers, issue types).",
+        schema: z.object({
+            query_texts: z
+                .string()
+                .describe("Comma-separated query strings to search for evidence"),
+            limit: z
+                .number()
+                .optional()
+                .describe("Max results per query (default: 5)"),
+            threshold: z
+                .number()
+                .optional()
+                .describe("Minimum similarity score 0–1 (default: 0.7)"),
         }),
     }
 );

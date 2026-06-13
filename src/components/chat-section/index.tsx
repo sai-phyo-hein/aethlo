@@ -1,40 +1,64 @@
-import { useState, useRef, useEffect } from "react";
+import { useRef, useEffect } from "react";
+import { useTranslation } from "react-i18next";
 import { ChatMessage } from "./chat-message";
 import { ChatInput } from "./chat-input";
-import { useChatStore } from "@/store/useChatStore";
-import { callLambdaChatHandler } from "@/services/lambda-chat";
+import { useChatStore, type Message } from "@/store/useChatStore";
+import { callLambdaChatHandler, ChatTurn } from "@/services/lambda-chat";
 
-export interface Message {
-  id: string;
-  content: string;
-  role: "user" | "assistant";
-  timestamp: Date;
-  thinking?: string;
-  thinkingSteps?: ThinkingStep[];
-}
+// Message/ThinkingStep now live in the store (it owns the message list). Re-
+// exported here so chat-message.tsx's `import { Message, ThinkingStep } from
+// "./index"` keeps working unchanged.
+export type { Message, ThinkingStep } from "@/store/useChatStore";
 
-export interface ThinkingStep {
-  step: string;
-  message: string;
-  timestamp: Date;
-  details?: any;
-  status?: 'running' | 'complete' | 'error';
+// Keep the history we send to the backend compact: only a recent window,
+// metadata stripped, each message truncated. This bounds token cost while
+// preserving enough context for the backend to resolve cross-turn references
+// like "it", "that", or "the above".
+const COMPACT_HISTORY_WINDOW = 6;
+const COMPACT_MESSAGE_CHARS = 800;
+
+function buildCompactHistory(
+  messages: Message[],
+  processingPlaceholder: string
+): ChatTurn[] {
+  return messages
+    .filter(
+      (m) =>
+        m.id !== "1" && // seeded greeting, never real content
+        !!m.content &&
+        m.content !== processingPlaceholder // skip a stalled "Processing..." bubble
+    )
+    .slice(-COMPACT_HISTORY_WINDOW)
+    .map((m) => ({
+      role: m.role,
+      content:
+        m.content.length > COMPACT_MESSAGE_CHARS
+          ? `${m.content.slice(0, COMPACT_MESSAGE_CHARS).trimEnd()}…`
+          : m.content,
+    }));
 }
 
 export const ChatInterface = () => {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      id: "1",
-      content: "Hello! How can I help you today?",
-      role: "assistant",
-      timestamp: new Date(),
-    },
-  ]);
-  const { chatProcessing } = useChatStore();
-  const { setChatProcessing } = useChatStore();
+  const { t, i18n } = useTranslation();
+  const messages = useChatStore((s) => s.messages);
+  const setMessages = useChatStore((s) => s.setMessages);
+  const currentSessionId = useChatStore((s) => s.currentSessionId);
+  const isLoadingSession = useChatStore((s) => s.isLoadingSession);
+  const refreshSessions = useChatStore((s) => s.refreshSessions);
+  const chatProcessing = useChatStore((s) => s.chatProcessing);
+  const setChatProcessing = useChatStore((s) => s.setChatProcessing);
 
   const currentAssistantMessageId = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  // Keep the greeting in sync with the selected language. The store seeds the
+  // greeting with empty content (it has no i18n); this fills/updates it. The
+  // greeting keeps id "1" for its lifetime, so it's safe to update in place.
+  useEffect(() => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === "1" ? { ...m, content: t("chat.greeting") } : m))
+    );
+  }, [i18n.language, t, setMessages]);
 
   // Scroll to bottom when messages change
   useEffect(() => {
@@ -55,10 +79,10 @@ export const ChatInterface = () => {
     // Create placeholder assistant message
     const assistantMessageId = (Date.now() + 1).toString();
     currentAssistantMessageId.current = assistantMessageId;
-    
+
     const assistantMessage: Message = {
       id: assistantMessageId,
-      content: "Processing...",
+      content: t("chat.processing"),
       role: "assistant",
       timestamp: new Date(),
       thinkingSteps: [],
@@ -69,10 +93,15 @@ export const ChatInterface = () => {
       await callLambdaChatHandler(
         {
           message: content,
+          // Prior turns (compact) — current message goes in `message` above.
+          // `messages` here is the state before this turn is appended, which
+          // is exactly the prior conversation we want.
+          history: buildCompactHistory(messages, t("chat.processing")),
           requestId: assistantMessageId,
+          chatSessionId: currentSessionId,
         },
         (chunk) => {
-          
+
           setMessages((prev) =>
             prev.map((msg) => {
               if (msg.id !== assistantMessageId) return msg;
@@ -84,10 +113,10 @@ export const ChatInterface = () => {
                     ...msg,
                     thinkingSteps: [
                       ...(msg.thinkingSteps || []),
-                      { 
-                        step: chunk.node || "unknown", 
-                        message: chunk.message, 
-                        timestamp: new Date(), 
+                      {
+                        step: chunk.node || "unknown",
+                        message: chunk.message,
+                        timestamp: new Date(),
                         status: "running",
                         details: chunk.details,
                       },
@@ -100,7 +129,7 @@ export const ChatInterface = () => {
                   const nodeIndex = existingSteps.findIndex(
                     s => s.step === chunk.node && s.status === "running"
                   );
-                  
+
                   if (nodeIndex >= 0) {
                     // Update existing step
                     const updatedSteps = [...existingSteps];
@@ -116,10 +145,10 @@ export const ChatInterface = () => {
                       ...msg,
                       thinkingSteps: [
                         ...existingSteps,
-                        { 
-                          step: chunk.node || "progress", 
-                          message: chunk.message, 
-                          timestamp: new Date(), 
+                        {
+                          step: chunk.node || "progress",
+                          message: chunk.message,
+                          timestamp: new Date(),
                           status: "running",
                           details: chunk.details,
                         },
@@ -131,7 +160,7 @@ export const ChatInterface = () => {
                   // Mark a node as complete
                   return {
                     ...msg,
-                    thinkingSteps: (msg.thinkingSteps || []).map(s => 
+                    thinkingSteps: (msg.thinkingSteps || []).map(s =>
                       s.step === chunk.node && s.status === "running"
                         ? { ...s, status: "complete", message: chunk.message, details: chunk.details }
                         : s
@@ -174,26 +203,34 @@ export const ChatInterface = () => {
       currentAssistantMessageId.current = null;
     } finally {
       setChatProcessing(false);
+      // The backend persists the turn at the end of the stream; refetch so the
+      // new/updated session appears in the sidebar. DynamoDB reads are
+      // eventually consistent, so it may take ~1s to show up.
+      refreshSessions();
     }
   };
 
   return (
-    <div className="flex flex-col h-full max-w-4xl mx-auto w-full relative">
-      {/* Messages area */}
-      <div className="flex-1 overflow-y-auto px-4 py-6 pb-24">
-        {messages.length === 0 ? (
+    <div className="flex flex-col h-full w-full">
+      {/* Messages area - full width so the scrollbar hugs the section's right edge */}
+      <div className="flex-1 overflow-y-auto [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-300/60 dark:[&::-webkit-scrollbar-thumb]:bg-zinc-700/60 hover:[&::-webkit-scrollbar-thumb]:bg-zinc-400/70 dark:hover:[&::-webkit-scrollbar-thumb]:bg-zinc-600/70">
+        {isLoadingSession ? (
+          <div className="flex items-center justify-center h-full">
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">{t("chat.processing")}</p>
+          </div>
+        ) : messages.length === 0 ? (
           <div className="flex items-center justify-center h-full">
             <div className="text-center">
               <h2 className="text-2xl font-semibold mb-2 text-zinc-900 dark:text-zinc-200">
-                How can I help you today?
+                {t("chat.greetingShort")}
               </h2>
               <p className="text-sm text-zinc-600 dark:text-zinc-400">
-                Start a conversation by typing a message below.
+                {t("chat.startConversation")}
               </p>
             </div>
           </div>
         ) : (
-          <div className="space-y-6">
+          <div className="max-w-4xl mx-auto w-full px-4 py-6 space-y-6">
             {messages.map((message) => {
               return <ChatMessage key={message.id} message={message} />;
             })}
@@ -202,8 +239,8 @@ export const ChatInterface = () => {
         )}
       </div>
 
-      {/* Input area - Fixed at bottom */}
-      <div className="absolute bottom-0 left-0 right-0 border-t px-4 py-4 border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+      {/* Input area - pinned at bottom, outside the scroll container */}
+      <div className="border-t px-4 py-4 border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
         <div className="max-w-4xl mx-auto">
           <ChatInput onSend={handleSendMessage} disabled={chatProcessing} />
         </div>

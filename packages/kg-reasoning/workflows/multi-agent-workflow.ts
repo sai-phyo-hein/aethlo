@@ -14,6 +14,7 @@ import { PreProcessor } from "../agents/preprocessor";
 import { setMarkdownManager } from "../agents/tools/markdown-tools";
 import {
     MultiAgentState,
+    ChatTurn,
     createInitialState,
     updateStateFromOrchestrator,
     updateStateFromPreprocessor,
@@ -281,7 +282,7 @@ export async function orchestratorNode(
                 result = await orchestrator.analyzeAndPlanWithContext(updatedState);
             } else {
                 console.log("[Orchestrator] Using ReAct mode (no pre-processor IDs)");
-                result = await orchestrator.analyzeAndPlan(updatedState.userQuery);
+                result = await orchestrator.analyzeAndPlan(updatedState.userQuery, updatedState.chatHistory);
             }
         } catch (planError) {
             console.error(`\n❌ Failed to analyze and plan:`);
@@ -670,7 +671,8 @@ export async function synthesizerNode(
         console.log(`\n🔄 Running synthesizer agent with model: ${state.llmModelSynthesizer}`);
         const result = await synthesizerAgent.synthesizeAnswer(
             state.userQuery,
-            state.strategies
+            state.strategies,
+            state.chatHistory
         );
 
         // Update state with synthesizer results
@@ -753,6 +755,7 @@ export async function synthesizerNode(
 export async function runMultiAgentWorkflow(params: {
     userQuery: string;
     requestId?: string;
+    chatHistory?: ChatTurn[];
     llmProvider?: string;
     llmModelOrchestrator?: string;
     llmModelWorker?: string;
@@ -776,6 +779,7 @@ export async function runMultiAgentWorkflow(params: {
     let state = createInitialState({
         userQuery: params.userQuery,
         requestId: params.requestId,
+        chatHistory: params.chatHistory,
         llmProvider: params.llmProvider || process.env.REASONING_PROVIDER || "openai",
         llmModelOrchestrator: params.llmModelOrchestrator || process.env.ORCHESTRATOR_MODEL || "gpt-4",
         llmModelWorker: params.llmModelWorker || process.env.WORKER_MODEL || "gpt-4",

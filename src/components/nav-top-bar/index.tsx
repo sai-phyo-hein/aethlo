@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
-import { Moon, Sun, Settings } from "lucide-react";
+import { Moon, Sun } from "lucide-react";
 import { useTheme } from "../../contexts/ThemeContext";
+import { LanguageSwitcher } from "./language-switcher";
 
 export const NavTopBar = () => {
   const { theme, toggleTheme } = useTheme();
@@ -13,7 +14,7 @@ export const NavTopBar = () => {
           ethlo
         </h1>
       </div>
-      
+
       <div className="flex items-center gap-2">
         <Button
           onClick={toggleTheme}
@@ -23,13 +24,7 @@ export const NavTopBar = () => {
         >
           {theme === "light" ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
         </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          className="h-9 w-9 hover:bg-zinc-100 text-zinc-600 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-        >
-          <Settings className="h-4 w-4" />
-        </Button>
+        <LanguageSwitcher />
       </div>
     </nav>
   );

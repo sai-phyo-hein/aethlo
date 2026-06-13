@@ -11,6 +11,9 @@
  *  - listQueryResults handler receives the (unused) input arg to satisfy tool() signature
  *  - setMarkdownManager now called automatically on first getManager() if LAMBDA_TASK_ROOT
  *    is set, so the caller doesn't have to remember to call it
+ *  - writeQueryResults now slims raw Neo4j rows before serialising: strips embedding
+ *    vectors, sparse index arrays, raw source text, and internal integer IDs so that
+ *    the synthesizer context window is not exhausted by bloated result payloads.
  */
 
 import { tool } from "@langchain/core/tools";
@@ -25,6 +28,115 @@ interface FileInfo {
   path: string;
   size: number;
   modified: string;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Slim helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Node properties kept for synthesis — everything else is dropped.
+// canonical_id and name identify the entity; type describes what it is.
+const KEEP_NODE_PROPS = new Set(["name", "canonical_id", "type"]);
+
+// Relationship properties kept for synthesis.
+// type_name carries the semantic relation; community_id scopes it to a village.
+// Everything else (chunk_id, updated_at, status, label, embeddings, sparse
+// arrays, source/raw text) is indexing metadata irrelevant to the synthesizer.
+const KEEP_REL_PROPS = new Set(["community_id"]);
+
+/** Extract only name, canonical_id, type from a node. */
+function slimNode(value: any): Record<string, any> {
+  const props = value.properties ?? {};
+  const out: Record<string, any> = {};
+  for (const k of KEEP_NODE_PROPS) if (k in props) out[k] = props[k];
+  return out;
+}
+
+/** Extract predicate name from a relationship. */
+function slimRelType(value: any): string {
+  return value.type_name ?? value.type ?? "";
+}
+
+/** Extract community_id from a relationship, or null. */
+function slimRelCommunity(value: any): string | null {
+  return (value.properties ?? {}).community_id ?? null;
+}
+
+/**
+ * Render a path as an ordered chain: [node, predicate, node, predicate, node, ...].
+ *
+ * Preserves connectivity — the synthesizer reads the chain left-to-right and
+ * knows exactly which nodes are joined by which predicate, rather than receiving
+ * two separate parallel arrays of nodes and relationships.
+ */
+function slimPath(value: any): Record<string, any> {
+  const nodes: any[] = value.nodes ?? [];
+  const rels:  any[] = value.relationships ?? [];
+  if (nodes.length === 0) return { chain: [] };
+  const chain: any[] = [slimNode(nodes[0])];
+  for (let i = 0; i < rels.length; i++) {
+    chain.push(slimRelType(rels[i]));
+    if (i + 1 < nodes.length) chain.push(slimNode(nodes[i + 1]));
+  }
+  const communitySet = new Set(
+    rels.map(slimRelCommunity).filter((c): c is string => c !== null)
+  );
+  return { chain, community_ids: [...communitySet] };
+}
+
+/** Slim a single Neo4j value — used for non-triple row fields. */
+function slimValue(value: any): any {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return value;
+  }
+  const nodeType = value.type;
+  if (nodeType === "node")         return slimNode(value);
+  if (nodeType === "relationship") return { predicate: slimRelType(value), community_id: slimRelCommunity(value) };
+  if (nodeType === "path")         return slimPath(value);
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(value)) out[k] = slimValue(v);
+  return out;
+}
+
+/**
+ * Slim one raw Neo4j result row.
+ *
+ * Detects the common subject/r/object triple shape and renders it as:
+ *   { subject: {name, canonical_id, type},
+ *     predicate: "REL_TYPE",
+ *     object: {name, canonical_id, type},
+ *     community_id: "..." }
+ *
+ * Path rows are rendered as a chain list so connectivity is explicit.
+ * All other shapes are slimmed field-by-field.
+ */
+function slimResult(result: QueryResult): QueryResult {
+  const subj = result.subject;
+  const rel  = result.r;
+  const obj  = result.object;
+  if (
+    subj && rel && obj &&
+    typeof subj === "object" && subj.type === "node" &&
+    typeof rel  === "object" && rel.type  === "relationship" &&
+    typeof obj  === "object" && obj.type  === "node"
+  ) {
+    const community_id = result.community_id ?? slimRelCommunity(rel);
+    return {
+      subject:      slimNode(subj),
+      predicate:    slimRelType(rel),
+      object:       slimNode(obj),
+      community_id,
+    };
+  }
+  // Path rows: keep only the path key (rendered as a chain), drop "rels"
+  // which is the raw relationships(path) column and duplicates the chain.
+  const pathKey = "path" in result ? "path" : "p" in result ? "p" : null;
+  if (pathKey) {
+    return { [pathKey]: slimValue(result[pathKey]) };
+  }
+  const out: QueryResult = {};
+  for (const [k, v] of Object.entries(result)) out[k] = slimValue(v);
+  return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -67,9 +179,15 @@ export class MarkdownToolsManager {
   /**
    * Write query results to a markdown file.
    *
+   * Raw Neo4j results are slimmed before writing: embedding vectors, sparse
+   * index arrays, raw source text, and internal integer IDs are stripped.
+   * This keeps each result row to the fields that matter for synthesis
+   * (names, canonical_ids, labels, predicate type, community_id) and avoids
+   * exhausting the synthesizer context window.
+   *
    * @param strategy_name - Name of the query strategy
    * @param query         - The Cypher query executed
-   * @param results       - List of query results
+   * @param results       - List of query results (raw from Neo4j)
    * @param metadata      - Optional metadata about the query
    * @returns Path to the created markdown file
    */
@@ -115,10 +233,16 @@ export class MarkdownToolsManager {
       lines.push("### Error\n");
       lines.push(`\`\`\`\n${results[0].error}\n\`\`\`\n`);
     } else {
-      for (let i = 0; i < results.length; i++) {
+      // Slim raw Neo4j rows before serialising: drops embeddings, sparse arrays,
+      // raw source text, and internal integer IDs. Keeps everything the
+      // synthesizer needs (names, canonical_ids, labels, predicate type,
+      // community_id). Prevents a single strategy's output from exhausting the
+      // synthesizer's context window.
+      const slimmed = results.map(slimResult);
+      for (let i = 0; i < slimmed.length; i++) {
         lines.push(`### Result ${i + 1}\n`);
         lines.push("```json");
-        lines.push(JSON.stringify(results[i], null, 2));
+        lines.push(JSON.stringify(slimmed[i], null, 2));
         lines.push("```\n");
       }
     }
@@ -245,10 +369,7 @@ let _manager: MarkdownToolsManager | null = null;
 
 function getManager(): MarkdownToolsManager {
   if (_manager === null) {
-    // Auto-detect Lambda: always use /tmp to avoid read-only /var/task
-    const defaultPath = process.env.LAMBDA_TASK_ROOT
-      ? "/tmp/query_results"
-      : "/tmp/query_results";
+    const defaultPath = "/tmp/query_results";
     _manager = new MarkdownToolsManager(defaultPath);
   }
   return _manager;

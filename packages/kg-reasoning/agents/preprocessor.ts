@@ -36,6 +36,7 @@ interface PreProcessorOutput {
     community_ids: string[];
     entity_details: Record<string, { name: string; score: number; query: string }>;
     predicate_details: Record<string, { name: string; score: number; query: string }>;
+    evidence_ids: string[];
     query_type: "pathing" | "exploration" | "community" | "general";
     needs_pathing: boolean;
     needs_community: boolean;
@@ -46,6 +47,12 @@ interface SourceEntry {
     predicates: string[];
     _raw_entities: string[];
     _raw_predicates: string[];
+    // FIX 5: store per-source so restructureByIndices never uses positional
+    // indexing into the deduplicated communityIds list.
+    _community_id: string | null;
+    // Qdrant point id of the evidence hit this source came from, retained so
+    // the filtered evidence ids can be surfaced for persistence.
+    _evidence_id: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -87,14 +94,16 @@ export class PreProcessor {
         let filteredEntities: string[];
         let filteredPredicates: string[];
         let filteredCommunities: string[];
+        let filteredEvidenceIds: string[];
 
         try {
             const filterResult = await this.filterWithLLM(userQuery, sources);
-            const restructured = this.restructureByIndices(sources, filterResult, communityIds);
+            const restructured = this.restructureByIndices(sources, filterResult);
             filteredEntities = restructured.entities;
             filteredPredicates = restructured.predicates;
             filteredCommunities = restructured.communities;
-            console.log(`  🎯 Filtered: ${filteredEntities.length} entities, ${filteredPredicates.length} predicates`);
+            filteredEvidenceIds = restructured.evidenceIds;
+            console.log(`  🎯 Filtered: ${filteredEntities.length} entities, ${filteredPredicates.length} predicates, ${filteredEvidenceIds.length} evidence`);
         } catch (e) {
             // Inclusive fallback: use everything from evidence
             console.log(`  ⚠️  LLM filter failed (${e}), using all evidence items`);
@@ -102,6 +111,7 @@ export class PreProcessor {
             filteredEntities = allItems.entities;
             filteredPredicates = allItems.predicates;
             filteredCommunities = allItems.communities;
+            filteredEvidenceIds = allItems.evidenceIds;
         }
 
         if (!filteredEntities.length && !filteredPredicates.length) {
@@ -129,7 +139,8 @@ export class PreProcessor {
             entityDetails,
             predicateIds,
             predicateDetails,
-            filteredCommunities
+            filteredCommunities,
+            filteredEvidenceIds
         );
     }
 
@@ -177,6 +188,10 @@ export class PreProcessor {
                 predicates: predicates.map((p: string, j: number) => `${j}. ${p}`),
                 _raw_entities: entities,
                 _raw_predicates: predicates,
+                // FIX 5: store community_id directly so restructureByIndices
+                // can read it without positional indexing into communityIds.
+                _community_id: cid ?? null,
+                _evidence_id: point.id ?? null,
             };
             if (cid && !communityIds.includes(cid)) {
                 communityIds.push(cid);
@@ -251,11 +266,18 @@ export class PreProcessor {
     private restructureByIndices(
         sources: Record<string, SourceEntry>,
         filterResult: any,
-        communityIds: string[]
-    ): { entities: string[]; predicates: string[]; communities: string[] } {
+    ): { entities: string[]; predicates: string[]; communities: string[]; evidenceIds: string[] } {
         const entitySet = new Set<string>();
         const predicateSet = new Set<string>();
         const survivingCommunities = new Set<string>();
+        const evidenceIdSet = new Set<string>();
+
+        // Collect all community IDs across sources for the fallback case.
+        const allCommunityIds = Array.from(new Set(
+            Object.values(sources)
+                .map(s => s._community_id)
+                .filter((c): c is string => c !== null)
+        ));
 
         const filterSources = filterResult?.sources || {};
 
@@ -278,39 +300,47 @@ export class PreProcessor {
                 }
             }
 
-            // Collect community_id for surviving sources
-            const srcIdx = parseInt(sourceKey.split("_")[1]);
-            if (srcIdx < communityIds.length) {
-                survivingCommunities.add(communityIds[srcIdx]);
-            }
+            // FIX 5: read community_id stored directly on the source —
+            // the old positional communityIds[srcIdx] was unrelated to
+            // source_N because communityIds is a deduplicated list.
+            const cid = sourceData._community_id;
+            if (cid) survivingCommunities.add(cid);
+
+            // A source that survived filtering => its evidence hit is "filtered
+            // evidence". Surface its Qdrant point id for persistence.
+            if (sourceData._evidence_id) evidenceIdSet.add(sourceData._evidence_id);
         }
 
-        // If no source matched, keep all communities as fallback
-        if (survivingCommunities.size === 0 && communityIds.length > 0) {
-            communityIds.forEach(c => survivingCommunities.add(c));
+        // Fallback: keep all communities if none survived filtering
+        if (survivingCommunities.size === 0 && allCommunityIds.length > 0) {
+            allCommunityIds.forEach(c => survivingCommunities.add(c));
         }
 
         return {
             entities: Array.from(entitySet).sort(),
             predicates: Array.from(predicateSet).sort(),
             communities: Array.from(survivingCommunities).sort(),
+            evidenceIds: Array.from(evidenceIdSet).sort(),
         };
     }
 
     private allFromSources(
         sources: Record<string, SourceEntry>,
         communityIds: string[]
-    ): { entities: string[]; predicates: string[]; communities: string[] } {
+    ): { entities: string[]; predicates: string[]; communities: string[]; evidenceIds: string[] } {
         const entitySet = new Set<string>();
         const predicateSet = new Set<string>();
+        const evidenceIdSet = new Set<string>();
         for (const val of Object.values(sources)) {
             val._raw_entities.forEach(e => entitySet.add(e));
             val._raw_predicates.forEach(p => predicateSet.add(p));
+            if (val._evidence_id) evidenceIdSet.add(val._evidence_id);
         }
         return {
             entities: Array.from(entitySet).sort(),
             predicates: Array.from(predicateSet).sort(),
             communities: communityIds,
+            evidenceIds: Array.from(evidenceIdSet).sort(),
         };
     }
 
@@ -381,7 +411,8 @@ export class PreProcessor {
         entityDetails: Record<string, any>,
         predicateIds: string[],
         predicateDetails: Record<string, any>,
-        communityIds: string[]
+        communityIds: string[],
+        evidenceIds: string[]
     ): PreProcessorOutput {
         const { queryType, needsPathing, needsCommunity } = this.classifyQuery(
             userQuery,
@@ -396,6 +427,7 @@ export class PreProcessor {
             community_ids: communityIds,
             entity_details: entityDetails,
             predicate_details: predicateDetails,
+            evidence_ids: evidenceIds,
             query_type: queryType,
             needs_pathing: needsPathing,
             needs_community: needsCommunity,
@@ -451,6 +483,7 @@ export class PreProcessor {
             community_ids: [],
             entity_details: {},
             predicate_details: {},
+            evidence_ids: [],
             query_type: "general",
             needs_pathing: false,
             needs_community: false,

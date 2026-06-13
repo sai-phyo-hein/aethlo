@@ -1,14 +1,9 @@
 import { Button } from "@/components/ui/button";
 import { MessageSquare } from "lucide-react";
-
-interface Session {
-  id: string;
-  title: string;
-  timestamp: string;
-}
+import { SessionMeta } from "@/services/lambda-chat";
 
 interface SessionItemProps {
-  session: Session;
+  session: SessionMeta;
   isSelected: boolean;
   onSelect: (id: string) => void;
 }
@@ -32,7 +27,7 @@ export const SessionItem = ({ session, isSelected, onSelect }: SessionItemProps)
           {session.title}
         </p>
         <p className="text-xs overflow-hidden text-ellipsis whitespace-nowrap text-zinc-500">
-          {session.timestamp}
+          {new Date(session.timestamp).toLocaleString()}
         </p>
       </div>
     </Button>

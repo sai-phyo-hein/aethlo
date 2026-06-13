@@ -21,7 +21,21 @@ import {
   getAllCommunityIds,
 } from "./tools/qdrant-tools";
 import { getCommunitiesFromRelationshipsTool, getTopConnectedNodesTool } from "./tools/neo4j-tools";
-import type { MultiAgentState } from "../workflows/state";
+import type { MultiAgentState, ChatTurn } from "../workflows/state";
+
+/**
+ * Render compact prior turns as a labelled context block.
+ * Injected into prompts ONLY to resolve references in the current question
+ * ("it", "that", "the above") — never to re-answer old turns.
+ */
+function formatChatHistory(history?: ChatTurn[]): string {
+  if (!history || history.length === 0) return "";
+  const lines = history
+    .map((turn) => `${turn.role === "user" ? "User" : "Assistant"}: ${turn.content}`)
+    .join("\n");
+  return `## Prior Conversation (use ONLY to resolve references in the current question — do not re-answer old turns)
+${lines}`;
+}
 
 
 const ORCHESTRATOR_SYSTEM_PROMPT = `You are an Orchestrator Agent for a knowledge graph reasoning system.
@@ -279,7 +293,7 @@ export class OrchestratorAgent {
    * @param userQuery - The user's natural language question
    * @returns Plan containing strategies and metadata
    */
-  async analyzeAndPlan(userQuery: string): Promise<OrchestratorPlan> {
+  async analyzeAndPlan(userQuery: string, chatHistory?: ChatTurn[]): Promise<OrchestratorPlan> {
     if (!this.llm || !this.agent) {
       await this.initialize();
     }
@@ -293,7 +307,8 @@ export class OrchestratorAgent {
       console.log("[Orchestrator] Tools count:", this.tools.length);
       
       // Build enhanced query with additional instructions (matching Python's analyze_and_plan pattern)
-      const enhancedQuery = `${userQuery}
+      const historyBlock = formatChatHistory(chatHistory);
+      const enhancedQuery = `${historyBlock ? historyBlock + "\n\n" : ""}${userQuery}
 
 Please:
 1. **Detect if this is a broad community query**: Check if the query is asking for general/comprehensive information about a community (e.g., "What can we know about หมู่ 1?", "Tell me about Moo 1") vs a specific question.
@@ -676,12 +691,14 @@ ${predicateLines.length ? predicateLines.join("\n") : "  (none)"}
 ### Needs Pathing: ${needsPathing}
 ### Needs Community: ${needsCommunity}`;
 
+    const historyBlock = formatChatHistory(state.chatHistory);
+
     // Single-shot LLM call — no ReAct agent, no tools.
     // Pre-processor already resolved all IDs; the orchestrator just formats strategies.
     const messages = [
       new SystemMessage({ content: ORCHESTRATOR_CONTEXT_PROMPT }),
       new HumanMessage({
-        content: `${contextBlock}\n\nUser Question: ${userQuery}\n\nPlan up to 5 strategies using the canonical IDs above. Return ONLY valid JSON.`,
+        content: `${historyBlock ? historyBlock + "\n\n" : ""}${contextBlock}\n\nUser Question: ${userQuery}\n\nPlan up to 5 strategies using the canonical IDs above. Return ONLY valid JSON.`,
       }),
     ];
 
