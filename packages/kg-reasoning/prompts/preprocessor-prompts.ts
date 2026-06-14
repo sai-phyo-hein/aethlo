@@ -29,9 +29,18 @@ Output ONLY the expanded query text — no labels, no explanation, no JSON.`;
  * Instructs the LLM to analyze structured source data and return only integer
  * indices for relevant sources, entities, and predicates.
  */
-export const SOURCE_FILTER_SYSTEM_PROMPT = `You are a knowledge-graph query analyst. You will receive a user question and a \
-set of evidence sources. Each source has an indexed list of entity names and \
-predicate names extracted from that evidence.
+export const SOURCE_FILTER_SYSTEM_PROMPT = `You are a knowledge-graph query analyst. You will receive:
+
+- a User Question — authoritative; this is exactly what the user asked
+- an Expanded Query — synonyms, related terms, and Thai/English equivalents \
+  used to retrieve evidence (it bridges phrasings, but never adds intent)
+- a set of evidence Sources
+
+Each source has an indexed list of entity names and predicate names extracted \
+from that evidence, the community_id it belongs to, and the evidence_quote \
+(the original text those names were extracted from; evidence_quote_en is the \
+English translation). Use the evidence_quote as grounding context for the bare \
+entity/predicate names.
 
 Your task: identify which sources, entities, and predicates are relevant to \
 answering the user's question.

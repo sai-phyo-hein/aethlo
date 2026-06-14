@@ -53,6 +53,11 @@ interface SourceEntry {
     // Qdrant point id of the evidence hit this source came from, retained so
     // the filtered evidence ids can be surfaced for persistence.
     _evidence_id: string | null;
+    // Evidence quote carried per-source so the filter LLM has grounding context
+    // for the bare entity/predicate names. Predicates are plain strings here,
+    // so the quote lives at the source level, not on each predicate.
+    _evidence_quote: string;
+    _evidence_quote_en: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -97,7 +102,7 @@ export class PreProcessor {
         let filteredEvidenceIds: string[];
 
         try {
-            const filterResult = await this.filterWithLLM(userQuery, sources);
+            const filterResult = await this.filterWithLLM(userQuery, expanded, sources);
             const restructured = this.restructureByIndices(sources, filterResult);
             filteredEntities = restructured.entities;
             filteredPredicates = restructured.predicates;
@@ -192,6 +197,8 @@ export class PreProcessor {
                 // can read it without positional indexing into communityIds.
                 _community_id: cid ?? null,
                 _evidence_id: point.id ?? null,
+                _evidence_quote: point.evidence_quote ?? "",
+                _evidence_quote_en: point.evidence_quote_en ?? "",
             };
             if (cid && !communityIds.includes(cid)) {
                 communityIds.push(cid);
@@ -207,12 +214,19 @@ export class PreProcessor {
 
     private async filterWithLLM(
         userQuery: string,
+        expandedQuery: string,
         sources: Record<string, SourceEntry>
     ): Promise<any> {
-        // Strip internal keys for the prompt
+        // Build the per-source payload sent to the filter LLM. community_id and
+        // the evidence_quote give the model grounding context for the bare
+        // entity/predicate names. (Predicates are plain strings here, so the
+        // quote is attached at the source level, not per-predicate.)
         const cleanSources: Record<string, any> = {};
         for (const [key, val] of Object.entries(sources)) {
             cleanSources[key] = {
+                community_id: val._community_id,
+                evidence_quote: val._evidence_quote,
+                evidence_quote_en: val._evidence_quote_en,
                 entities: val.entities,
                 predicates: val.predicates,
             };
@@ -222,6 +236,7 @@ export class PreProcessor {
 
         const humanMsg =
             `User Question: ${userQuery}\n\n` +
+            `Expanded Query: ${expandedQuery}\n\n` +
             `Sources:\n${sourcesJson}`;
 
         const messages = [
