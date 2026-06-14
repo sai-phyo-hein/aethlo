@@ -2,6 +2,7 @@ import { create } from "zustand";
 import {
   listChatSessions,
   loadChatSession,
+  deleteChatSession,
   SessionMeta,
   ChatTurnRow,
 } from "@/services/lambda-chat";
@@ -69,6 +70,7 @@ interface ChatState {
   startNewSession: () => void;
   selectSession: (id: string) => Promise<void>;
   refreshSessions: () => Promise<void>;
+  deleteSession: (id: string) => Promise<void>;
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -113,6 +115,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set({ sessions });
     } catch (e) {
       console.error("[ChatStore] Failed to refresh sessions:", e);
+    }
+  },
+
+  deleteSession: async (id) => {
+    try {
+      await deleteChatSession(id);
+      set((state) => {
+        const sessions = state.sessions.filter((s) => s.id !== id);
+        // If we deleted the active session, start fresh so the chat pane
+        // never shows messages for a session that no longer exists.
+        if (state.currentSessionId === id) {
+          return {
+            sessions,
+            currentSessionId: crypto.randomUUID(),
+            messages: [buildGreeting()],
+          };
+        }
+        return { sessions };
+      });
+    } catch (e) {
+      console.error("[ChatStore] Failed to delete session:", e);
     }
   },
 }));

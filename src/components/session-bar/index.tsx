@@ -1,9 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { SessionItem } from "./session-item";
 import { NewChatButton } from "./new-chat-button";
+import { SessionContextMenu, ContextMenuState } from "./session-context-menu";
 import { useChatStore } from "@/store/useChatStore";
 
 interface SessionBarProps {
@@ -17,6 +18,8 @@ export const SessionBar = ({ isCollapsed, onToggleCollapse }: SessionBarProps) =
   const currentSessionId = useChatStore((s) => s.currentSessionId);
   const selectSession = useChatStore((s) => s.selectSession);
   const refreshSessions = useChatStore((s) => s.refreshSessions);
+  const deleteSession = useChatStore((s) => s.deleteSession);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
 
   // Load the past sessions (from DynamoDB) once on mount.
   useEffect(() => {
@@ -59,10 +62,23 @@ export const SessionBar = ({ isCollapsed, onToggleCollapse }: SessionBarProps) =
               session={session}
               isSelected={currentSessionId === session.id}
               onSelect={selectSession}
+              onContextMenu={(e, target) => {
+                e.preventDefault();
+                setCtxMenu({ x: e.clientX, y: e.clientY, sessionId: target.id });
+              }}
             />
           ))}
         </div>
       )}
+
+      <SessionContextMenu
+        menu={ctxMenu}
+        onClose={() => setCtxMenu(null)}
+        onDelete={(id) => {
+          void deleteSession(id);
+          setCtxMenu(null);
+        }}
+      />
     </aside>
   );
 };

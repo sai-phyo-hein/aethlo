@@ -1,5 +1,5 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, ScanCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, ScanCommand, QueryCommand, BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
 
 // Read API for the ChatMessages log. Non-streaming (buffered Function URL),
 // unlike the streaming ChatHandler. SST externalizes @aws-sdk/*, so the Lambda
@@ -128,6 +128,46 @@ export const handler = async (event: FunctionUrlEvent) => {
                 aiAnswer: String(it.aiAnswer ?? ""),
             }));
             return json(200, { turns });
+        }
+
+        if (action === "delete") {
+            const sid = body.chatSessionId;
+            if (typeof sid !== "string" || !sid) {
+                return json(400, { error: "chatSessionId required" });
+            }
+            // Query every turn in the session (hash = chatSessionId). The range
+            // key (chatTime) is required for a DeleteRequest, so fetch it too.
+            const queried = await ddb.send(
+                new QueryCommand({
+                    TableName: tableName,
+                    KeyConditionExpression: "chatSessionId = :sid",
+                    ProjectionExpression: "chatSessionId, chatTime",
+                    ExpressionAttributeValues: { ":sid": sid },
+                })
+            );
+            const items = (queried.Items ?? []) as {
+                chatSessionId: string;
+                chatTime: string;
+            }[];
+            // BatchWriteCommand takes at most 25 request items per call.
+            for (let i = 0; i < items.length; i += 25) {
+                const batch = items.slice(i, i + 25);
+                await ddb.send(
+                    new BatchWriteCommand({
+                        RequestItems: {
+                            [tableName]: batch.map((it) => ({
+                                DeleteRequest: {
+                                    Key: {
+                                        chatSessionId: it.chatSessionId,
+                                        chatTime: it.chatTime,
+                                    },
+                                },
+                            })),
+                        },
+                    })
+                );
+            }
+            return json(200, { deleted: items.length });
         }
 
         return json(400, { error: `Unknown action: ${String(action)}` });

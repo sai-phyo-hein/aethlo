@@ -1,3 +1,4 @@
+import type { MouseEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { MessageSquare } from "lucide-react";
 import { SessionMeta } from "@/services/lambda-chat";
@@ -6,9 +7,10 @@ interface SessionItemProps {
   session: SessionMeta;
   isSelected: boolean;
   onSelect: (id: string) => void;
+  onContextMenu?: (e: MouseEvent<HTMLButtonElement>, session: SessionMeta) => void;
 }
 
-export const SessionItem = ({ session, isSelected, onSelect }: SessionItemProps) => {
+export const SessionItem = ({ session, isSelected, onSelect, onContextMenu }: SessionItemProps) => {
   return (
     <Button
       key={session.id}
@@ -19,6 +21,7 @@ export const SessionItem = ({ session, isSelected, onSelect }: SessionItemProps)
           : "hover:bg-zinc-200 text-zinc-600 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
       }`}
       onClick={() => onSelect(session.id)}
+      onContextMenu={(e) => onContextMenu?.(e, session)}
       title={session.title}
     >
       <MessageSquare className="h-4 w-4 flex-shrink-0" />

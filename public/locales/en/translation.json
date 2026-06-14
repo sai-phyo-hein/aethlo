@@ -1,7 +1,8 @@
 {
   "sidebar": {
     "chats": "Chats",
-    "newChat": "New Chat"
+    "newChat": "New Chat",
+    "delete": "Delete"
   },
   "chat": {
     "greeting": "Hello! How can I help you today?",

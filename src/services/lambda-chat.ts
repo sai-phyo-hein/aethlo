@@ -75,6 +75,21 @@ export const loadChatSession = async (
   return Array.isArray(data?.turns) ? data.turns : [];
 };
 
+/**
+ * Delete one session and all its turns from the ChatHistory Function URL.
+ * Non-streaming: returns parsed JSON. No-op (deleted: 0) if the id is unknown.
+ */
+export const deleteChatSession = async (
+  chatSessionId: string
+): Promise<void> => {
+  const res = await fetch(LAMBDA_URLS.chatHistory, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "delete", chatSessionId }),
+  });
+  if (!res.ok) throw new Error(`deleteChatSession failed: ${res.status}`);
+};
+
 export const callLambdaChatHandler = async (
   request: ChatRequest,
   onChunk?: (data: any) => void
