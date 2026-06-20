@@ -9,6 +9,9 @@
     "greetingShort": "How can I help you today?",
     "startConversation": "Start a conversation by typing a message below.",
     "processing": "Processing...",
+    "copy": "Copy",
+    "download": "Download",
+    "copied": "Copied",
     "input": {
       "placeholder": "Type your message...",
       "hint": "Press Enter to send, Shift+Enter for new line"
