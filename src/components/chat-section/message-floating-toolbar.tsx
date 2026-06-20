@@ -58,7 +58,7 @@ export const MessageFloatingToolbar = ({
     "flex items-center justify-center h-5 w-5 text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors";
 
   return (
-    <div className="flex items-center gap-2 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-sm px-1">
+    <div className="flex items-center gap-2 rounded-md bg-white dark:bg-zinc-900 shadow-sm px-1">
       {!isUserMessage && (
         <button
           type="button"

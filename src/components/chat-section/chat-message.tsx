@@ -140,7 +140,7 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
               revealing it on hover doesn't shift the message. Assistant turns get
               Evidence/Copy/Download; user messages get Copy only. */}
           {showActions && (
-            <div className="absolute bottom-full right-0 mb-1">
+            <div className="absolute bottom-full right-2">
               <MessageFloatingToolbar message={message} messageType={message.role} />
             </div>
           )}
