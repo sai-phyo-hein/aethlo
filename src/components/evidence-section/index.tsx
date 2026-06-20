@@ -116,7 +116,7 @@ export const EvidenceDialog = () => {
         role="dialog"
         aria-modal="true"
         aria-label={t("evidence.title")}
-        className="flex flex-col bg-white dark:bg-zinc-900 rounded-2xl shadow-2xl border border-zinc-200 dark:border-zinc-700 overflow-hidden h-[60vh] w-[40vw]"
+        className="flex flex-col bg-white dark:bg-zinc-900 rounded-2xl shadow-2xl border border-zinc-200 dark:border-zinc-700 overflow-hidden h-[70vh] w-[60vw]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header — separated from the content below by a line (border-b). */}
@@ -134,8 +134,9 @@ export const EvidenceDialog = () => {
           </button>
         </div>
 
-        {/* Content — scrollable; fills the remaining height (flex-1). */}
-        <div className="flex-1 overflow-y-auto px-5 py-4">
+        {/* Content — scrollable; fills the remaining height (flex-1). Scrollbar
+            styled to match the chat-section message area (thin, translucent). */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-300/60 dark:[&::-webkit-scrollbar-thumb]:bg-zinc-700/60 hover:[&::-webkit-scrollbar-thumb]:bg-zinc-400/70 dark:hover:[&::-webkit-scrollbar-thumb]:bg-zinc-600/70">
           {error ? (
             <div className="flex items-center justify-center h-full">
               <p className="text-sm text-center text-zinc-500 dark:text-zinc-400">

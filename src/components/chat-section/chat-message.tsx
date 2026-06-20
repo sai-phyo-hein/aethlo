@@ -149,9 +149,9 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
               onClick={() => openEvidence(message.id)}
               aria-label={t("evidence.title")}
               title={t("evidence.title")}
-              className="absolute -top-2 -right-2 flex items-center justify-center h-5 w-5 text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100 bg-white dark:bg-zinc-900 rounded-full border border-zinc-200 dark:border-zinc-700 shadow-sm transition-colors"
+              className="absolute top-0 -right-10 flex items-center justify-center h-8 w-8 text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100 bg-white dark:bg-zinc-900 shadow-sm transition-colors"
             >
-              <FileQuestionMark className="h-4 w-4" />
+              <FileQuestionMark className="h-8 w-8" />
             </button>
           )}
         </div>

@@ -75,9 +75,19 @@ function slimNode(value: any): Record<string, any> {
   return out;
 }
 
-/** Extract predicate name from a relationship. */
+/**
+ * Extract the predicate name from a serialized relationship.
+ *
+ * neo4j-tools' serializeValue writes the Neo4j relationship type under the
+ * camelCase key `typeName`; the Python original this module mirrors used
+ * snake_case `type_name`. Accept either. Do NOT fall back to `value.type` —
+ * that is the structural discriminator ("node"|"relationship"|"path"), not a
+ * predicate, and was the cause of every triple rendering as
+ * `subj -> (relationship) -> obj` (see the slimResult triple / slimPath hop
+ * paths, both of which route through here).
+ */
 function slimRelType(value: any): string {
-  return value.type_name ?? value.type ?? "";
+  return value.type_name ?? value.typeName ?? "";
 }
 
 /** Extract community_id from a relationship, or null. */

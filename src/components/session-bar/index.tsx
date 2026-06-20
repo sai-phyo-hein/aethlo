@@ -55,7 +55,7 @@ export const SessionBar = ({ isCollapsed, onToggleCollapse }: SessionBarProps) =
 
       {/* Sessions list */}
       {!isCollapsed && (
-        <div className="flex flex-col flex-1 overflow-y-auto px-2 py-2 gap-1">
+        <div className="flex flex-col flex-1 overflow-y-auto px-2 py-2 gap-1 [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-300/60 dark:[&::-webkit-scrollbar-thumb]:bg-zinc-700/60 hover:[&::-webkit-scrollbar-thumb]:bg-zinc-400/70 dark:hover:[&::-webkit-scrollbar-thumb]:bg-zinc-600/70">
           {sessions.map((session) => (
             <SessionItem
               key={session.id}
