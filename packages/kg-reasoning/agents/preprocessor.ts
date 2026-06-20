@@ -155,6 +155,13 @@ export class PreProcessor {
     llmProvider: string;
     llmModel: string;
     llm: any = null;
+    // Separate, higher-temperature LLM used ONLY for query expansion.
+    // Expansion benefits from genuinely diverse rewrites, whereas the
+    // filtering/classification calls (community resolution, Stage A/B) want
+    // low-temperature determinism — so expansion gets its own instance
+    // rather than sharing the 0.1-temperature this.llm. getReasoningLLM
+    // caches by temperature, so this and this.llm stay distinct instances.
+    llmExpansion: any = null;
     qdrantManager: any = null;
 
     constructor(llmProvider: string, llmModel?: string) {
@@ -167,6 +174,13 @@ export class PreProcessor {
             this.llm = await getReasoningLLM(this.llmProvider, this.llmModel, 0.1);
         }
         return this.llm;
+    }
+
+    private async getExpansionLLM() {
+        if (!this.llmExpansion) {
+            this.llmExpansion = await getReasoningLLM(this.llmProvider, this.llmModel, 0.7);
+        }
+        return this.llmExpansion;
     }
 
     private getQdrantManager() {
@@ -354,7 +368,9 @@ export class PreProcessor {
     // ------------------------------------------------------------------
 
     private async expandQuery(userQuery: string): Promise<string> {
-        const llm = await this.getLLM();
+        // Use the higher-temperature expansion LLM — diversity of rewrites
+        // matters here, unlike the deterministic filtering calls.
+        const llm = await this.getExpansionLLM();
         const messages = [
             new SystemMessage({ content: QUERY_EXPANSION_SYSTEM_PROMPT }),
             new HumanMessage({ content: userQuery }),
