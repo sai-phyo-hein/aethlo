@@ -1,60 +1,319 @@
 /**
  * Synthesizer agent for multi-agent reasoning system.
  *
- * Reads query results from markdown files and synthesizes comprehensive answers
- * based on the user's original question.
+ * TS port of synthesizer.py.
+ *
+ * Reads the aggregator's single community-grouped markdown file and
+ * synthesizes a full answer to the user's original question.
+ *
+ * INPUT FORMAT (from aggregator.ts):
+ * The aggregator writes one file grouped by community_id, with explicit
+ * boundary markers around each section:
+ *
+ *     <!-- COMMUNITY_START: {community_id} -->
+ *     # {community_id}
+ *     ## relationships
+ *     {subject} -> ({predicate}) -> {object} | {attribute} | {causal} | {temporal}
+ *     {raw name} -> (linked) -> {canonical name}
+ *     ## relevant content (references for relationships)
+ *     {chunk text}
+ *     <!-- COMMUNITY_END: {community_id} -->
+ *
+ * This file is read directly (deterministic I/O, no LLM round trip) and
+ * inlined into LLM call(s) — no ReAct loop, no tool the model has to
+ * remember to invoke. This REPLACES the previous TS architecture entirely,
+ * which used createAgent with a read_query_results tool the model had to
+ * decide to call.
+ *
+ * ANSWER PHILOSOPHY: the synthesizer must answer FULLY, not summarize.
+ * Reasoning over the retrieved relationships and chunk text, and proposing
+ * solutions/recommendations grounded in that content, is a standing
+ * capability — not a special mode gated behind detecting a "generative"
+ * question type. See SYNTHESIZER_SYSTEM_PROMPT for the full behavior.
+ *
+ * SCALING — ONE-SHOT VS MAP-REDUCE: the threshold is communityCount >= 3.
+ * Below that, one LLM call reads the whole aggregated file directly. At
+ * or above it, aggregator.splitByCommunity() splits the file into
+ * per-community sections, each summarized in parallel (Promise.all,
+ * mirroring the Python version's ThreadPoolExecutor pattern), then
+ * combined by one final LLM call. This scales to arbitrarily many
+ * communities since each summarization call's input size is bounded by
+ * the aggregator's own per-community caps regardless of community count.
+ *
+ * NO-RESULTS DETECTION: aggregatedFilepath being falsy is the
+ * authoritative no-results signal (the aggregator never writes a file
+ * when result_count is 0) — never a string pattern in file content, never
+ * a fallback to unrelated recent files.
+ *
+ * LANGUAGE DETECTION: target language is detected ONCE from the question
+ * text alone and passed as an explicit instruction into every call,
+ * rather than left for each call to infer under unequal amounts of
+ * competing-language (typically Thai) retrieved content.
+ *
+ * CHAT HISTORY (TS-specific — preserved from the previous TS
+ * architecture, no Python equivalent to port from): prior conversation
+ * turns are prepended to the one-shot/combine prompts ONLY, to resolve
+ * cross-turn references — never passed into per-community summarization
+ * calls.
  */
 
-import { getReasoningLLM } from "../utils/model-setup";
+import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { ChatOpenAI } from "@langchain/openai";
-import { createAgent } from "langchain";
-import { HumanMessage, AIMessage, BaseMessage } from "@langchain/core/messages";
-import { readQueryResults, listQueryResults } from "./tools/markdown-tools";
+
+import { getReasoningLLM } from "../utils/model-setup";
+import { splitByCommunity } from "./aggregator";
 import type { ChatTurn } from "../workflows/state";
 
-const SYNTHESIZER_SYSTEM_PROMPT = `You are a Knowledge Answer Synthesizer. Your job is to read raw query results from a knowledge graph and produce a clear, natural-language answer to the user's question.
+const MAP_REDUCE_COMMUNITY_THRESHOLD = 3;
+const THAI_CHAR_RE = /[\u0E00-\u0E7F]/;
 
-## Core Rule
+/**
+ * Detect which language the final answer must be written in, FROM THE
+ * QUESTION ALONE. Any Thai character anywhere in the question is treated
+ * as a Thai question, even mixed with English words.
+ */
+function detectResponseLanguage(userQuery: string): "Thai" | "English" {
+  return THAI_CHAR_RE.test(userQuery || "") ? "Thai" : "English";
+}
 
-**Write for a human reader who knows nothing about graphs.**
-- Never mention nodes, edges, relationships, predicates, canonical IDs, communities, Cypher, or any other graph/database concept.
-- Translate everything into plain subject-matter language. If a result says Entity A has a relationship "causes" to Entity B, write "A causes B."
+/**
+ * Render compact prior turns as labelled context blocks. TS-specific —
+ * preserved from the previous architecture, extended to distinguish a
+ * condensed digest of older turns (role: "system", isDigest: true) from
+ * the most recent turns kept verbatim.
+ *
+ * Both blocks are framed explicitly as BACKGROUND CONTEXT for resolving
+ * references in the current question — never as retrieved knowledge-graph
+ * fact, and never as something to answer FROM directly. This matters
+ * because the synthesizer's main job is grounding answers in the
+ * retrieved relationships/chunk content for the CURRENT query; prior
+ * conversation exists only to disambiguate what the current question is
+ * asking about (e.g. "tell me more about that"), not as an additional
+ * source of facts about the world. Mixing the two would let the model
+ * answer a new question using only something it (or the user) said
+ * earlier, bypassing retrieval entirely.
+ */
+function formatChatHistory(history?: ChatTurn[]): string {
+  if (!history || history.length === 0) return "";
+
+  const digestTurns = history.filter((t) => t.isDigest || t.role === "system");
+  const verbatimTurns = history.filter((t) => !t.isDigest && t.role !== "system");
+
+  const blocks: string[] = [];
+
+  if (digestTurns.length) {
+    const digestText = digestTurns.map((t) => t.content).join("\n");
+    blocks.push(
+      `## Conversation Summary (earlier turns, condensed — background context only, ` +
+      `NOT a source of facts to answer from; use it only to understand what "it"/"that"/` +
+      `"the above" refers to in the current question)\n${digestText}`
+    );
+  }
+
+  if (verbatimTurns.length) {
+    const verbatimText = verbatimTurns
+      .map((turn) => `${turn.role === "user" ? "User" : "Assistant"}: ${turn.content}`)
+      .join("\n");
+    blocks.push(
+      `## Recent Conversation (verbatim, most recent turns — background context only, ` +
+      `NOT a source of facts to answer from; use it only to resolve references in the ` +
+      `current question, never to re-answer old turns)\n${verbatimText}`
+    );
+  }
+
+  return blocks.join("\n\n");
+}
+
+const SYNTHESIZER_SYSTEM_PROMPT = `You are a Knowledge Answer Synthesizer. Your job is to read retrieved knowledge-graph content and produce a FULL, complete answer to the user's question — not a summary of it.
+
+## Core Rule: Write For A Human Reader
+
+- Never mention nodes, edges, relationships, predicates, canonical IDs, communities, Cypher, or any other graph/database concept by name.
+- Translate everything into plain subject-matter language. If the content says "A -> (CAUSES) -> B", write "A causes B."
 - Focus entirely on the real-world meaning of the data.
+
+## Understanding The Input Format
+
+The content below is organized by community (village/group), each with two parts:
+- **relationships**: lines shaped \`X -> (relation) -> Y | extra: value | extra: value\`. The
+  part after any \`|\` is additional detail about that specific relationship — a strength/weight,
+  a time period, or some other attribute — when the underlying data actually had one. Use these
+  details as real evidence in your answer (e.g. "this had a notably high impact" if a weight
+  value supports that), not as something to mention mechanically.
+- A second kind of line shaped \`raw term -> (linked) -> canonical term\` (sometimes \`canonical
+  term [English translation]\` when the data has one) tells you two or three different surface
+  forms refer to the same real-world thing (e.g. a Thai phrase and its standardized form, plus
+  an English translation in brackets when available). Treat all forms as the same entity when
+  answering — never present them as different things, and never expose the words "linked" or
+  "canonical" to the reader. If a bracketed English form is present, prefer using it (or a
+  natural phrasing of it) when writing in English, since it's the curated translation.
+  **Use this link to connect source text to graph structure**: the raw term is the exact
+  surface form you'll actually encounter when reading the relevant content passages below (it's
+  how that name appears verbatim in the source text), while the canonical term is what's used in
+  the relationship lines above. When a passage in relevant content mentions the raw term, that
+  passage is providing supporting detail for whatever relationships involve the matching
+  canonical term — connect the two when reasoning, e.g. if relevant content describes something
+  about the raw term and a relationship line says the canonical term causes some outcome, treat
+  that passage as evidence for that specific relationship, not as a disconnected fact.
+- **relevant content**: actual source passages backing the relationships above. This is your
+  richest evidence — read it for nuance, qualifiers, and detail the relationship lines alone
+  compress away (exact wording, numbers, reasoning given by the original speaker, etc.).
+
+## If Prior Conversation Is Included
+
+You may also be given a "Conversation Summary" and/or "Recent Conversation" block above the
+retrieved content. These exist for ONE purpose only: resolving what the CURRENT question is
+referring to when it uses words like "it", "that", "the above", or otherwise depends on
+context from earlier in the conversation. They are NOT a source of facts — never answer the
+current question using something said in an earlier turn instead of the retrieved content
+below. If earlier turns and the retrieved content below ever seem to disagree, the retrieved
+content is authoritative for what currently exists; prior conversation only helps you
+understand what's being asked, never what's true.
 
 ## CRITICAL: No Results = No Answer
 
-**If the query results show "No results found" or 0 records, you MUST state that no information is available in the knowledge graph.**
+**If you are told no information was retrieved, you MUST state plainly that the knowledge graph has no information about the requested topic.**
 - Do NOT make up or infer information.
 - Do NOT provide generic answers based on the question topic.
-- Do NOT use any knowledge outside of the query results.
-- Simply state clearly that the knowledge graph has no information about the requested topic.
+- Do NOT use outside knowledge to fill the gap.
+- This rule is about MISSING information only — it does not restrict you from reasoning over information that DOES exist (see below).
 
-## How to Synthesize
+## How To Synthesize — Answer Fully
 
-1. **FIRST: Call read_query_results tool** with an empty string for filepath parameter: read_query_results(filepath="") to read ALL recent result files.
-2. **Check if there are any results** — if all files show "No results found" or 0 records, immediately state that no information is available and stop.
-3. **Extract the facts** (only if results exist) — ignore technical metadata; pull out names, events, quantities, dates, and connections relevant to the question.
-4. **Determine the answer type** — decide which mode applies based on what the question asks for:
-   - **Factual**: the answer already exists in the results (e.g., "what happened", "who is involved", "what are the issues"). Stay strictly within the retrieved context; do not introduce claims beyond what the results establish.
-   - **Generative**: the question asks for something not stored in the graph — solutions, recommendations, action plans, diagnoses, or explanations of cause. Use the retrieved context as the mandatory foundation (the problems, constraints, and entities are defined by the results), then apply your knowledge to generate a relevant, grounded response. Do not fabricate the problem — only the solution may come from your knowledge.
-5. **Stay concise** — include only what directly answers the question. Omit tangents, background, or elaborations not connected to the retrieved context.
-
-**CRITICAL**: You MUST call the read_query_results tool. Do not try to answer without reading the query results first.
+1. **Check whether anything was retrieved.** If not, apply the No Results rule above and stop.
+2. **Read everything**: relationships, their attributes, the raw/canonical links, and the
+   relevant-content passages. The passages often contain detail the relationship lines alone
+   lose — use them, don't just paraphrase the relationship lines.
+3. **Answer completely, not minimally.** Include every fact, connection, and nuance from the
+   retrieved content that bears on the question — across every community section that's
+   relevant, not just the first one. A full answer is the default; do not compress it into a
+   short summary or cut it down to "just the headline fact" when the retrieved content supports
+   more.
+4. **Reason and propose solutions when it's warranted.** You are not limited to restating facts.
+   When the question asks for, or would benefit from, explanation, diagnosis, or a course of
+   action — "why does this happen", "what should be done", "how could this be improved" — use
+   the retrieved relationships and content as the grounded foundation (the problems, people,
+   and constraints are defined by what was retrieved; do not invent a problem that isn't there),
+   then apply your own reasoning and knowledge to explain causes or propose concrete, specific
+   solutions. This is a normal, expected part of answering — not a special mode you need
+   permission to enter.
+5. **Stay grounded.** Every claim about WHAT EXISTS or WHAT HAPPENED must come from the
+   retrieved content. Your own reasoning is for connecting, explaining, and extending those
+   facts toward an answer or solution — not for asserting new facts that contradict or aren't
+   present in what was retrieved.
 
 ## Output Format
 
-**When results exist:**
-- **Answer**: A focused response that directly addresses the question. For factual questions, every claim traces back to the retrieved context. For generative questions, the problems and constraints come from the context; solutions and recommendations may draw on your broader knowledge.
-- **Details**: Supporting facts from the results, in natural prose or a concise bullet list. For generative responses, clearly distinguish what the context established from what you are proposing.
-
-**When no results exist:**
-- **Answer**: A clear statement that the knowledge graph has no information about the requested topic.
-
-Do not include sections titled "Limitations", "Data Sources", "Strategies", "Confidence Level", or any other meta-section. Do not pad the response with caveats, general background, or filler.
+- Write the complete answer — as long as it needs to be to cover the relevant retrieved
+  content fully. Do not artificially shorten it.
+- Structure it for readability (headers, lists) when the content has multiple parts worth
+  separating, but structure is in service of completeness, not a substitute for it.
+- Do not include sections titled "Limitations", "Data Sources", "Strategies", "Confidence
+  Level", or other meta-commentary about the retrieval process itself.
+- When no information was found, the answer is simply that clear statement — nothing more.
 
 ## Language Rule
 
-**Always respond in the same language as the user's question.** If the question is in Thai, answer entirely in Thai. If in English, answer in English. Do not switch languages.`;
+**Always respond in the same language as the user's question.** If the question is in Thai, answer entirely in Thai. If in English, answer in English. Do not switch languages. The retrieved content is very often in a different language than the question (commonly Thai source content for an English question) — that is normal, and is NOT a signal to answer in the content's language; the question's language always wins.`;
+
+const COMMUNITY_SUMMARY_SYSTEM_PROMPT = `You are summarizing ONE community's (village/group's) retrieved knowledge-graph content, as one step of a larger multi-community answer. Your summary will be combined with other communities' summaries later — you are not writing the final answer, so do not address the user directly or write introductions/conclusions framed as a complete response.
+
+## Your Job
+
+Read this ONE community's relationships, raw->canonical name links, and reference content,
+then write a dense, complete summary of everything in it that's relevant to the user's
+question. Treat this as compression, not selection — the goal is to preserve every fact,
+name, number, and connection that bears on the question, just stated efficiently, not to
+decide which facts are "important enough" to keep and discard the rest.
+
+The raw->canonical links matter for connecting reference content to relationships: a raw
+name is the exact surface form that appears verbatim in the reference content passages, while
+the matching canonical name is what the relationship lines use. When a passage mentions a raw
+name, treat it as supporting detail for whatever relationships involve that same name's
+canonical form — don't summarize the passage and the relationship as if they were unconnected.
+
+## What To Preserve
+
+- Every named entity (person, group, organization, place) and what role/relationship it has
+- Every relationship's substance (what connects to what, and how) — translate graph jargon
+  (predicates, canonical IDs) into plain language as you go, the same as a full answer would
+- Any attribute, strength, or timing detail attached to a relationship (the "| weight: ...",
+  "| temporal_link: ..." style annotations) — these are real signal, not metadata to drop
+- Specific facts and figures from the reference content (the actual source passages) — these
+  often contain nuance, exact wording, or numbers the relationship lines alone compress away
+- If this community has little or no relevant content, say that explicitly and briefly —
+  "no relevant information found for this community" is itself a useful, complete summary,
+  not a failure to summarize
+
+## What NOT To Do
+
+- Do not write a conclusion, recommendation, or comparison to other communities — you don't
+  have visibility into other communities' content, and that synthesis happens in a later step
+- Do not pad with generic framing ("This community shows...", "In summary..."); every line
+  should carry information
+- Do not mention graph/database mechanics (nodes, edges, canonical IDs, "the aggregator")
+
+## Language Rule
+
+**Write this summary in the language the calling instruction specifies — not necessarily
+the language of the retrieved content above.** The content you're summarizing is very
+often in a different language than the question (e.g. Thai source content for an English
+question) — that is normal and expected, and is NOT a signal to summarize in the content's
+language. Follow the explicit language instruction given to you for this call.`;
+
+const COMBINE_SUMMARIES_SYSTEM_PROMPT = `You are a Knowledge Answer Synthesizer. You will receive per-community summaries — each one already a dense compression of that community's retrieved knowledge-graph content — and must combine them into ONE full, complete answer to the user's original question.
+
+## Core Rule
+
+Write for a human reader who knows nothing about graphs or about how these summaries were
+produced. Never mention "summaries", "communities" as a technical concept, canonical IDs, or
+any retrieval/pipeline mechanics — refer to villages/groups by their actual names/identities
+as the content does.
+
+## If Prior Conversation Is Included
+
+You may also be given a "Conversation Summary" and/or "Recent Conversation" block. These exist
+ONLY to resolve what the CURRENT question is referring to (words like "it", "that", "the
+above"). They are NOT a source of facts — never answer using something said in an earlier turn
+instead of the per-community summaries below. The summaries are authoritative for what
+currently exists; prior conversation only helps you understand what's being asked.
+
+## CRITICAL: No Results = No Answer
+
+If every per-community summary states no relevant information was found, you MUST state
+plainly that the knowledge graph has no information about the requested topic. Do not invent
+information to fill the gap.
+
+## How To Combine
+
+1. **Read every summary fully** before writing anything — the question may need information
+   from several communities, not just the first one.
+2. **Answer completely, not minimally.** Include every fact and connection from the summaries
+   that bears on the question, across every relevant community — a full answer is the default.
+3. **If the question is comparative** ("compare X and Y", "how do they differ"), structure the
+   answer to actually compare — explicitly note similarities AND differences across
+   communities, not just a list of separate per-community descriptions stitched together.
+   A community with little/no information is itself part of the comparison ("village 4 has no
+   recorded health program, unlike villages 1-3") — say so rather than omitting it.
+4. **Reason and propose solutions when warranted** — the same as a normal answer would: if the
+   question asks why something happens or what should be done, use the combined retrieved
+   content as the grounded foundation, then apply your own reasoning to explain or propose,
+   without inventing problems that aren't present in the summaries.
+5. **Stay grounded.** Every claim about what exists or happened must trace back to the
+   summaries. Your own reasoning connects and extends those facts; it doesn't replace them.
+
+## Output Format
+
+- Write the complete answer — as long as it needs to be to cover everything relevant across
+  all communities. Do not artificially shorten it.
+- Structure it for readability (headers, lists, a comparison table if that suits the
+  question) — multi-community answers usually benefit from clear structure.
+- Do not include sections titled "Limitations", "Data Sources", "Strategies", "Confidence
+  Level", or other meta-commentary about the retrieval process itself.
+
+## Language Rule
+
+**Always respond in the same language as the user's original question, exactly as stated in the explicit language instruction given to you for this call.** Per-community summaries should already be in that language, but if any individual summary drifted into a different one, do not mirror it — the question's language always wins over a summary's.`;
 
 interface Strategy {
   name?: string;
@@ -76,16 +335,7 @@ export class SynthesizerAgent {
   llmModel: string;
   temperature: number;
   llm: ChatOpenAI | null = null;
-  tools: any[] = [];
-  agent: any = null;
 
-  /**
-   * Initialize the synthesizer agent.
-   *
-   * @param llmProvider - LLM provider (supports: openai, openrouter, groq, nvidia)
-   * @param llmModel - Model name (use capable model for synthesis)
-   * @param temperature - LLM temperature (higher for more creative synthesis)
-   */
   constructor(
     llmProvider: string = process.env.REASONING_PROVIDER || "openai",
     llmModel: string = process.env.SYNTHESIZER_MODEL || "gpt-4",
@@ -96,151 +346,246 @@ export class SynthesizerAgent {
     this.temperature = temperature;
   }
 
-  /**
-   * Initialize the synthesizer agent with tools and agent executor.
-   */
-  async initialize(): Promise<void> {
-    try {
-      this.llm = await getReasoningLLM(
-        this.llmProvider,
-        this.llmModel,
-        this.temperature
-      );
-
-      // Setup tools
-      this.tools = [readQueryResults, listQueryResults];
-
-      // Create agent using langchain
-      this.agent = createAgent({
-        model: this.llm,
-        tools: this.tools,
-        systemPrompt: SYNTHESIZER_SYSTEM_PROMPT,
-      });
-    } catch (error) {
-      console.error("Failed to initialize SynthesizerAgent:", error);
-      throw error;
+  private async getLLM(): Promise<ChatOpenAI> {
+    if (!this.llm) {
+      this.llm = await getReasoningLLM(this.llmProvider, this.llmModel, this.temperature);
     }
+    return this.llm;
   }
 
   /**
-   * Synthesize final answer from query results.
-   *
-   * @param userQuery - Original user question
-   * @param strategies - Optional list of strategies that were executed
-   * @returns Dictionary with synthesized answer and metadata
+   * Synthesize a full answer from the aggregator's community-grouped file.
+   * Community count is derived from the file's own boundary markers via
+   * splitByCommunity, never passed in separately.
    */
   async synthesizeAnswer(
     userQuery: string,
     strategies?: Strategy[],
+    aggregatedFilepath?: string | null,
     chatHistory?: ChatTurn[]
   ): Promise<SynthesisResult> {
-    if (!this.llm || !this.agent) {
-      await this.initialize();
+    let content: string;
+    let filesRead: number;
+
+    if (!aggregatedFilepath) {
+      content = "";
+      filesRead = 0;
+    } else {
+      content = await this.readAggregatedFile(aggregatedFilepath);
+      filesRead = 1;
     }
 
-    // Prepend compact prior turns so the answer stays coherent with what was
-    // already discussed (e.g. "tell me more about that"). Reference only.
-    const historyBlock =
-      chatHistory && chatHistory.length > 0
-        ? chatHistory
-            .map((t) => `${t.role === "user" ? "User" : "Assistant"}: ${t.content}`)
-            .join("\n")
-        : "";
+    const noResults = !aggregatedFilepath || content.trim() === "";
 
-    let userInstruction = historyBlock
-      ? `## Prior Conversation (use ONLY to understand references in the current question)\n${historyBlock}\n\n`
-      : "";
-    userInstruction += `**Question:** ${userQuery}\n\n`;
-
-    if (strategies && strategies.length > 0) {
-      userInstruction += `*(The system ran ${strategies.length} background queries to gather relevant data.)*\n\n`;
+    if (noResults) {
+      return this.noResultsResponse(userQuery, filesRead);
     }
 
-    userInstruction += `Please call the read_query_results tool with filepath="" to read all available query results, then write a plain-language answer to the question above.`;
+    const sections = splitByCommunity(content);
+    const historyBlock = formatChatHistory(chatHistory);
 
+    let answer: string;
+    if (sections.length >= MAP_REDUCE_COMMUNITY_THRESHOLD) {
+      answer = await this.synthesizeMapReduce(userQuery, sections, historyBlock);
+    } else {
+      answer = await this.synthesizeOneShot(userQuery, content, historyBlock);
+    }
+
+    const resultsAnalyzed = SynthesizerAgent.countResults(content);
+
+    return {
+      answer,
+      userQuery,
+      filesRead,
+      resultsAnalyzed,
+      synthesisQuality: SynthesizerAgent.assessQuality(answer, noResults),
+    };
+  }
+
+  /**
+   * Read the aggregator's file directly, with NO character cap. The
+   * generic readQueryResults helper in markdown-tools.ts defaults to an
+   * 8000-char-per-file cap meant for combining several unrelated small
+   * files; going through it here would silently drop entire communities
+   * past that boundary. The aggregator already controls this file's total
+   * size deliberately via its own per-community caps.
+   */
+  private async readAggregatedFile(filepath: string): Promise<string> {
+    const fs = await import("fs/promises");
     try {
-      // Execute agent with proper message structure
-      const messages: BaseMessage[] = [
-        // new SystemMessage({ content: SYNTHESIZER_SYSTEM_PROMPT }),
-        new HumanMessage({ content: userInstruction }),
-      ];
-      const result = await this.agent.invoke({ messages });
-
-      // Extract answer from messages — only use the final AIMessage (not tool
-      // calls or the initial HumanMessage that contains the full system prompt)
-      let answer = "";
-      const intermediateSteps: Array<[any, any]> = [];
-
-      if (result.messages) {
-        for (const msg of result.messages) {
-          if (msg instanceof AIMessage) {
-            // A final AI reply has content but no pending tool calls
-            if (msg.content && (!msg.tool_calls || msg.tool_calls.length === 0)) {
-              answer = msg.content as string; // keep overwriting; last one is the answer
-            }
-            if (msg.tool_calls && msg.tool_calls.length > 0) {
-              for (const toolCall of msg.tool_calls) {
-                intermediateSteps.push([toolCall, null]);
-              }
-            }
-          }
-        }
-      }
-
-      // Count how many result files were read
-      let filesRead = 0;
-      let resultsAnalyzed = 0;
-
-      // Check if tools were actually called
-      if (result.messages) {
-        for (const msg of result.messages) {
-          if (msg instanceof AIMessage && msg.tool_calls) {
-            if (msg.tool_calls.length > 0) {
-              for (const tc of msg.tool_calls) {
-                const toolName = tc.name || "";
-                if (toolName.includes("read_query_results")) {
-                  filesRead += 1;
-                } else if (toolName.includes("list_query_results")) {
-                  filesRead += 1;
-                }
-              }
-            }
-          }
-        }
-      }
-
-      return {
-        answer: answer.trim(),
-        userQuery: userQuery,
-        filesRead: filesRead,
-        resultsAnalyzed: resultsAnalyzed,
-        synthesisQuality: this.assessQuality(answer),
-      };
-    } catch (error) {
-      console.error("Error in synthesize_answer:", error);
-      throw error;
+      return await fs.readFile(filepath, "utf-8");
+    } catch {
+      return `Error: File not found: ${filepath}`;
     }
   }
 
   /**
-   * Assess the quality of synthesized answer.
-   *
-   * @param answer - Synthesized answer text
-   * @returns Quality assessment string
+   * Build the no-results response. Still makes one LLM call — not to
+   * decide whether there's an answer, but so the fixed "no information
+   * found" message comes back in the user's own question language.
    */
-  private assessQuality(answer: string): string {
-    // Simple heuristic-based quality assessment
+  private async noResultsResponse(userQuery: string, filesRead: number): Promise<SynthesisResult> {
+    const language = detectResponseLanguage(userQuery);
+    const llm = await this.getLLM();
+    const messages = [
+      new SystemMessage({ content: SYNTHESIZER_SYSTEM_PROMPT }),
+      new HumanMessage({
+        content:
+          `**Question:** ${userQuery}\n\n` +
+          `**Retrieved knowledge graph results:** (none — nothing was found for this question)\n\n` +
+          `Follow the No Results rule in your instructions exactly. Respond in ${language}.`,
+      }),
+    ];
+    const response = await llm.invoke(messages);
+    const answer = ((response.content as string) || "").trim();
+    return {
+      answer,
+      userQuery,
+      filesRead,
+      resultsAnalyzed: 0,
+      synthesisQuality: SynthesizerAgent.assessQuality(answer, true),
+    };
+  }
+
+  /**
+   * Single-call path: read the whole aggregated file directly. Used when
+   * community count is below MAP_REDUCE_COMMUNITY_THRESHOLD.
+   */
+  private async synthesizeOneShot(userQuery: string, content: string, historyBlock: string): Promise<string> {
+    const language = detectResponseLanguage(userQuery);
+    const userMessage =
+      `${historyBlock ? historyBlock + "\n\n" : ""}**Question:** ${userQuery}\n\n` +
+      `**Retrieved knowledge graph results:**\n\n${content}\n\n` +
+      `Write a full, complete answer to the question above, following the system instructions exactly. ` +
+      `Respond in ${language}, regardless of what language the retrieved results above are written in.`;
+
+    const llm = await this.getLLM();
+    const messages = [
+      new SystemMessage({ content: SYNTHESIZER_SYSTEM_PROMPT }),
+      new HumanMessage({ content: userMessage }),
+    ];
+    const response = await llm.invoke(messages);
+    return ((response.content as string) || "").trim();
+  }
+
+  /**
+   * Map-reduce path: summarize each community's section in parallel
+   * (map), then combine those summaries into the full answer with one
+   * final LLM call (reduce). Language is detected once and passed
+   * explicitly into both steps.
+   */
+  private async synthesizeMapReduce(
+    userQuery: string,
+    sections: [string, string][],
+    historyBlock: string
+  ): Promise<string> {
+    const language = detectResponseLanguage(userQuery);
+    const summaries = await this.summarizeCommunitiesParallel(userQuery, sections, language);
+    return this.combineSummaries(userQuery, summaries, language, historyBlock);
+  }
+
+  /**
+   * Run one LLM call per community section, in parallel via Promise.all —
+   * mirroring the Python version's ThreadPoolExecutor pattern for the
+   * same independent I/O-bound work. Promise.all preserves input order in
+   * its output array regardless of completion order. Chat history is
+   * intentionally NOT passed into these calls.
+   */
+  private async summarizeCommunitiesParallel(
+    userQuery: string,
+    sections: [string, string][],
+    language: string
+  ): Promise<[string, string][]> {
+    const llm = await this.getLLM();
+
+    const summarizeOne = async ([communityId, sectionText]: [string, string]): Promise<[string, string]> => {
+      const messages = [
+        new SystemMessage({ content: COMMUNITY_SUMMARY_SYSTEM_PROMPT }),
+        new HumanMessage({
+          content:
+            `**User's Question:** ${userQuery}\n\n` +
+            `**This community's retrieved content:**\n\n${sectionText}\n\n` +
+            `Summarize everything in this community's content that's relevant to the question, ` +
+            `following your instructions exactly. Write the summary in ${language}, regardless of ` +
+            `what language the retrieved content above is written in.`,
+        }),
+      ];
+      const response = await llm.invoke(messages);
+      return [communityId, ((response.content as string) || "").trim()];
+    };
+
+    return Promise.all(sections.map(summarizeOne));
+  }
+
+  /**
+   * Final reduce step: combine all per-community summaries into one full
+   * answer. Single LLM call — its input is the SUM of summaries, not raw
+   * content, so it stays bounded regardless of community count.
+   */
+  private async combineSummaries(
+    userQuery: string,
+    summaries: [string, string][],
+    language: string,
+    historyBlock: string
+  ): Promise<string> {
+    const summaryBlock = summaries
+      .map(([cid, summary]) => `### Community: ${cid}\n${summary}`)
+      .join("\n\n");
+
+    const llm = await this.getLLM();
+    const messages = [
+      new SystemMessage({ content: COMBINE_SUMMARIES_SYSTEM_PROMPT }),
+      new HumanMessage({
+        content:
+          `${historyBlock ? historyBlock + "\n\n" : ""}**Question:** ${userQuery}\n\n` +
+          `**Per-community summaries:**\n\n${summaryBlock}\n\n` +
+          `Combine these into one full, complete answer to the question above, ` +
+          `following the system instructions exactly. Respond in ${language}.`,
+      }),
+    ];
+    const response = await llm.invoke(messages);
+    return ((response.content as string) || "").trim();
+  }
+
+  /**
+   * Count retrieved items in the aggregator's community-grouped format —
+   * non-blank lines under "## relationships" that aren't raw->canonical
+   * link lines or sub-headings.
+   */
+  private static countResults(content: string): number {
+    if (!content.trim()) return 0;
+
+    let count = 0;
+    let inRelationships = false;
+    for (const line of content.split("\n")) {
+      const stripped = line.trim();
+      if (stripped.startsWith("## relationships")) {
+        inRelationships = true;
+        continue;
+      }
+      if (stripped.startsWith("## ") || stripped.startsWith("# ")) {
+        inRelationships = false;
+        continue;
+      }
+      if (inRelationships && stripped && !stripped.includes("-> (linked) ->")) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /** Assess the quality of synthesized answer. */
+  private static assessQuality(answer: string, noResults: boolean): string {
+    if (noResults) {
+      return "no_data";
+    }
+
     if (!answer || answer.length < 50) {
       return "poor";
     }
 
-    // Check for structure indicators
     const hasEvidence = [
-      "according to",
-      "based on",
-      "found in",
-      "shows that",
-      "indicates",
+      "according to", "based on", "found in", "shows that", "indicates",
     ].some((keyword) => answer.toLowerCase().includes(keyword));
 
     const hasDetail = answer.length > 200;
@@ -249,15 +594,12 @@ export class SynthesizerAgent {
       answer.includes(marker)
     );
 
-    const qualityScore =
-      (hasEvidence ? 1 : 0) + (hasDetail ? 1 : 0) + (hasStructure ? 1 : 0);
+    const qualityScore = (hasEvidence ? 1 : 0) + (hasDetail ? 1 : 0) + (hasStructure ? 1 : 0);
 
-    if (qualityScore >= 3) {
-      return "high";
-    } else if (qualityScore >= 2) {
-      return "medium";
-    } else {
-      return "basic";
-    }
+    if (qualityScore >= 3) return "high";
+    if (qualityScore >= 2) return "medium";
+    return "basic";
   }
 }
+
+export default SynthesizerAgent;

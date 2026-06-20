@@ -7,18 +7,25 @@
  * orchestrator, worker, and synthesizer nodes.
  */
 
+import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { OrchestratorAgent } from "../agents/orchestrator";
 import { SynthesizerAgent } from "../agents/synthesizer";
 import { WorkerAgent } from "../agents/worker";
 import { PreProcessor } from "../agents/preprocessor";
+import { aggregateResults } from "../agents/aggregator";
 import { setMarkdownManager } from "../agents/tools/markdown-tools";
+import { uploadAggregatedFile, fetchAggregatedFile } from "../agents/tools/aggregator-store";
+import { getReasoningLLM } from "../utils/model-setup";
+import { CLASSIFY_AND_EXPAND_SYSTEM_PROMPT } from "../prompts/preprocessor-prompts";
 import {
     MultiAgentState,
     ChatTurn,
+    PreviousTurnContext,
     createInitialState,
     updateStateFromOrchestrator,
     updateStateFromPreprocessor,
     updateStateFromWorker,
+    updateStateFromAggregator,
     updateStateFromSynthesizer,
 } from "./state";
 
@@ -138,6 +145,114 @@ function extractToolErrors(messages: any[], step: string): ToolCallError[] {
 }
 
 /**
+ * Result of the classify+expand pre-step.
+ */
+interface ClassifyAndExpandResult {
+    expandedQuery: string;
+    isFollowupQuery: boolean;
+    /** Only set when isFollowupQuery is true AND the most recent turn actually has reusable content. */
+    reusableAggregatedS3Path?: string;
+}
+
+/**
+ * Classify+expand pre-step: runs BEFORE preprocessorNode, before any
+ * retrieval starts.
+ *
+ * NEW NODE. Combines two jobs into ONE LLM call (when chat history
+ * exists) rather than a separate classification call:
+ *   1. Expand the current query for better retrieval recall (same job
+ *      preprocessor.ts's own expandQuery does — skipped there when this
+ *      pre-step already produced a result, see preprocessor.ts's
+ *      preExpandedQuery param)
+ *   2. Classify whether the current question is a follow-up that can be
+ *      answered using ONLY what was already retrieved last turn, with NO
+ *      new retrieval needed at all
+ *
+ * When there's no chat history (first message in a conversation), there
+ * is nothing to be a follow-up OF — skips the LLM call entirely and
+ * returns isFollowupQuery: false with the query expanded via the plain
+ * QUERY_EXPANSION_SYSTEM_PROMPT path inside preprocessor.ts instead (i.e.
+ * this function does nothing and preprocessor.ts does its own expansion,
+ * exactly as before this feature existed).
+ *
+ * The actual SKIP decision (whether retrieval is actually bypassed) is
+ * made by the caller (runMultiAgentWorkflow), not here — this function
+ * only classifies and reports whether the most recent turn has a
+ * reusableAggregatedS3Path at all. Even a true isFollowupQuery with no
+ * reusable path available falls through to the normal full pipeline (see
+ * runMultiAgentWorkflow's routing) — never skip retrieval with nothing
+ * concrete to substitute for it.
+ */
+async function classifyAndExpandNode(
+    userQuery: string,
+    previousTurns: PreviousTurnContext[],
+    llmProvider: string,
+    llmModelPreprocessor: string
+): Promise<ClassifyAndExpandResult> {
+    if (!previousTurns.length) {
+        // Nothing to be a follow-up of — let preprocessor.ts do its own
+        // plain expansion as before.
+        return { expandedQuery: "", isFollowupQuery: false };
+    }
+
+    const mostRecentTurn = previousTurns[0]; // fetchClassifyLookback returns newest-first
+    const previousTurnSummary = previousTurns
+        .map((t, i) => `Turn -${i + 1}:\nUser: ${t.userInput}\nAssistant: ${t.aiAnswer.substring(0, 500)}${t.aiAnswer.length > 500 ? "..." : ""}`)
+        .join("\n\n");
+
+    try {
+        const llm = await getReasoningLLM(llmProvider, llmModelPreprocessor, 0.1);
+        const messages = [
+            new SystemMessage({ content: CLASSIFY_AND_EXPAND_SYSTEM_PROMPT }),
+            new HumanMessage({
+                content:
+                    `PREVIOUS TURN(S) (most recent first):\n${previousTurnSummary}\n\n` +
+                    `CURRENT QUESTION: ${userQuery}`,
+            }),
+        ];
+        const response = await llm.invoke(messages);
+        const raw = (response.content as string) || "";
+
+        let parsed: { expanded_query?: string; reasoning?: string; is_followup?: boolean } | null = null;
+        const fenceMatch = raw.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
+        const jsonText = fenceMatch ? fenceMatch[1] : raw.trim();
+        try {
+            parsed = JSON.parse(jsonText);
+        } catch {
+            console.warn("[ClassifyAndExpand] Failed to parse JSON response, treating as not-a-followup:", raw.substring(0, 200));
+        }
+
+        const isFollowupQuery = !!parsed?.is_followup;
+        const expandedQuery = parsed?.expanded_query || "";
+
+        // Only offer a reusable path if the model says this IS a
+        // follow-up AND the most recent turn genuinely has one on
+        // record. A follow-up classification with nothing to reuse
+        // still falls through to the full pipeline (see
+        // runMultiAgentWorkflow's routing) — this function just reports
+        // what's available, it doesn't decide the fallback.
+        const reusableAggregatedS3Path =
+            isFollowupQuery && mostRecentTurn.aggregatedS3Path ? mostRecentTurn.aggregatedS3Path : undefined;
+
+        // Logged at full length (not truncated) specifically so the
+        // high-bar "is this REALLY already 100% answered" judgment is
+        // auditable after the fact — given how costly a wrong true is
+        // (an ungrounded answer presented as fully grounded), being able
+        // to see exactly why the model said true matters more here than
+        // keeping logs terse.
+
+        return { expandedQuery, isFollowupQuery, reusableAggregatedS3Path };
+    } catch (error) {
+        // Non-fatal — any failure here just means "treat as a new
+        // question, run the full pipeline", never a thrown error that
+        // would break the request. Classification is purely an
+        // optimization; its failure must not affect correctness.
+        console.error("[ClassifyAndExpand] Failed, defaulting to full pipeline:", error);
+        return { expandedQuery: "", isFollowupQuery: false };
+    }
+}
+
+/**
  * PreProcessor node: Runs 9-step pipeline before orchestrator.
  *
  * Expands query, searches evidence, filters with LLM, resolves canonical IDs.
@@ -145,15 +260,17 @@ function extractToolErrors(messages: any[], step: string): ToolCallError[] {
  *
  * @param state - Current workflow state
  * @param streamCallback - Optional callback for streaming progress updates
+ * @param preExpandedQuery - Optional, already-expanded query from
+ *   classifyAndExpandNode (only set when chat history existed and that
+ *   pre-step's LLM call succeeded) — passed straight through to
+ *   preprocessor.run() so it skips its own redundant expansion call.
  * @returns Updated state with pre-processor results
  */
 export async function preprocessorNode(
     state: MultiAgentState,
-    streamCallback?: StreamCallback
+    streamCallback?: StreamCallback,
+    preExpandedQuery?: string
 ): Promise<MultiAgentState> {
-    console.log("\n" + "=".repeat(60));
-    console.log("🔍 PRE-PROCESSOR AGENT");
-    console.log("=".repeat(60));
 
     await streamCallback?.({
         type: "node_start",
@@ -169,16 +286,10 @@ export async function preprocessorNode(
             process.env.PREPROCESSING_MODEL || process.env.WORKER_MODEL || "gpt-4o-mini"
         );
 
-        const result = await preprocessor.run(updatedState.userQuery);
+        const result = await preprocessor.run(updatedState.userQuery, preExpandedQuery);
         updatedState = updateStateFromPreprocessor(updatedState, result);
 
-        console.log(`\n  ✅ Pre-processor complete:`);
-        console.log(`     - Query type: ${updatedState.preprocessor_query_type}`);
-        console.log(`     - Entity IDs: ${updatedState.preprocessor_entity_ids.length}`);
-        console.log(`     - Predicate IDs: ${updatedState.preprocessor_predicate_ids.length}`);
-        console.log(`     - Community IDs: ${updatedState.preprocessor_community_ids.length}`);
-        console.log(`     - Needs pathing: ${updatedState.preprocessor_needs_pathing}`);
-        console.log(`     - Needs community: ${updatedState.preprocessor_needs_community}`);
+        console.log(`\n  ✅ Pre-processor complete:\n     - Query type: ${updatedState.preprocessor_query_type}\n     - Entity IDs: ${updatedState.preprocessor_entity_ids.length}\n     - Predicate IDs: ${updatedState.preprocessor_predicate_ids.length}\n     - Community IDs: ${updatedState.preprocessor_community_ids.length}\n     - Needs pathing: ${updatedState.preprocessor_needs_pathing}\n     - Needs community: ${updatedState.preprocessor_needs_community}`);
 
         await streamCallback?.({
             type: "node_complete",
@@ -227,9 +338,6 @@ export async function orchestratorNode(
     state: MultiAgentState,
     streamCallback?: StreamCallback
 ): Promise<MultiAgentState> {
-    console.log("\n" + "=".repeat(60));
-    console.log("🎯 ORCHESTRATOR AGENT");
-    console.log("=".repeat(60));
 
     const toolErrors: ToolCallError[] = [];
 
@@ -278,10 +386,8 @@ export async function orchestratorNode(
         let result: any;
         try {
             if (hasPreprocessorResults) {
-                console.log("[Orchestrator] Using context-aware mode (pre-processor IDs available)");
                 result = await orchestrator.analyzeAndPlanWithContext(updatedState);
             } else {
-                console.log("[Orchestrator] Using ReAct mode (no pre-processor IDs)");
                 result = await orchestrator.analyzeAndPlan(updatedState.userQuery, updatedState.chatHistory);
             }
         } catch (planError) {
@@ -405,7 +511,6 @@ export function shouldContinueAfterOrchestrator(state: MultiAgentState): string 
         return "synthesizer";
     }
 
-    console.log(`\n➡️  Proceeding to workers with ${state.strategies.length} strategies`);
     return "workers";
 }
 
@@ -423,9 +528,6 @@ export async function workersNode(
     state: MultiAgentState,
     streamCallback?: StreamCallback
 ): Promise<MultiAgentState> {
-    console.log("\n" + "=".repeat(60));
-    console.log("⚙️  WORKER AGENTS (Parallel Execution)");
-    console.log("=".repeat(60));
 
     const workerErrors: ToolCallError[] = [];
 
@@ -445,11 +547,8 @@ export async function workersNode(
             return updatedState;
         }
 
-        console.log(`\nExecuting ${strategies.length} strategies in parallel...`);
-
         const workerPromises = strategies.map(async (strategy, index) => {
             try {
-                console.log(`   [Worker ${index + 1}] Starting: ${strategy.name}`);
                 
                 // Stream worker start
                 await streamCallback?.({
@@ -459,11 +558,25 @@ export async function workersNode(
                     details: { strategy: strategy.name, workerIndex: index + 1 },
                 });
                 
-                // Validate strategy has required data
-                if (!strategy.canonicalIds || 
-                    (!strategy.canonicalIds.entities?.length && !strategy.canonicalIds.predicates?.length)) {
+                // Validate strategy has required data — check BOTH the new
+                // tool-shaped spec (entity_ids/predicate_ids directly on
+                // the spec) and the legacy approach-shaped strategy
+                // (canonicalIds.entities/predicates), matching worker.ts's
+                // normalize() dual-shape handling. The previous version
+                // only ever checked canonicalIds, so it warned "no
+                // canonical IDs" on every new-style spec regardless of
+                // whether entity_ids actually had content.
+                const hasNewShapeIds =
+                    (strategy.entity_ids?.length ?? 0) > 0 || (strategy.predicate_ids?.length ?? 0) > 0;
+                const legacyIds = strategy.canonicalIds ?? strategy.canonical_ids;
+                const hasLegacyShapeIds =
+                    (legacyIds?.entities?.length ?? 0) > 0 || (legacyIds?.predicates?.length ?? 0) > 0;
+                const isCommunityExploreTool =
+                    strategy.tool === "community_explore" || strategy.approach === "community_exploration";
+
+                if (!hasNewShapeIds && !hasLegacyShapeIds && !isCommunityExploreTool) {
                     console.warn(`   [Worker ${index + 1}] ⚠️  Strategy has no canonical IDs`);
-                    
+
                     workerErrors.push({
                         toolName: `worker_${strategy.name}`,
                         errorType: ToolErrorType.VALIDATION_ERROR,
@@ -523,12 +636,7 @@ export async function workersNode(
         const successCount = results.filter(r => r.status === "success").length;
         const failedCount = results.filter(r => r.status === "failed").length;
         
-        console.log(`\n✅ Workers complete:`);
-        console.log(`   - Successful: ${successCount}/${strategies.length}`);
-        console.log(`   - Failed: ${failedCount}`);
-        console.log(`   - Tool errors: ${workerErrors.length}`);
-        console.log(`   - Total results: ${updatedState.totalResultsCount}`);
-        console.log(`   - Markdown files: ${updatedState.markdownFiles.length}`);
+        console.log(`\n✅ Workers complete:\n   - Successful: ${successCount}/${strategies.length}\n   - Failed: ${failedCount}\n   - Tool errors: ${workerErrors.length}\n   - Total results: ${updatedState.totalResultsCount}\n   - Markdown files: ${updatedState.markdownFiles.length}`);
 
         // Stream completion
         await streamCallback?.({
@@ -590,7 +698,7 @@ export async function workersNode(
 
 /**
  * Decision node after workers.
- * 
+ *
  * @param state - Current workflow state
  * @returns Next node name or "END"
  */
@@ -600,27 +708,176 @@ export function shouldContinueAfterWorkers(state: MultiAgentState): string {
         return "END";
     }
 
-    console.log("\n➡️  Proceeding to synthesizer");
+    return "aggregator";
+}
+
+/**
+ * Aggregator node: Deduplicate, rank, and group worker results by
+ * community.
+ *
+ * NEW NODE — the previous TS architecture had no aggregator step at all;
+ * workers fed directly into the synthesizer's own ReAct read_query_results
+ * tool, which read raw, unranked, undeduplicated JSON blocks. This node
+ * runs aggregateResults (see agents/aggregator.ts) to produce ONE ranked,
+ * deduplicated, community-grouped markdown file that the simplified
+ * synthesizer reads directly.
+ *
+ * Calls setMarkdownManager(state.requestId) before invoking
+ * aggregateResults — REQUIRED, not optional: aggregator.ts reads/writes
+ * through markdown-tools.ts's singleton manager, while worker.ts
+ * constructs its OWN per-call MarkdownToolsManager(basePath) scoped to
+ * /tmp/{requestId}/query_results. Without this call, the aggregator would
+ * read from the request-naive default path and never find the worker's
+ * actual files when requestId is set — the exact same pattern
+ * synthesizerNode already uses below, just one node earlier in the
+ * pipeline now.
+ *
+ * @param state - Current workflow state
+ * @param streamCallback - Optional callback for streaming progress updates
+ * @returns Updated state with aggregatedFilepath/aggregatedResultCount
+ */
+export async function aggregatorNode(
+    state: MultiAgentState,
+    streamCallback?: StreamCallback
+): Promise<MultiAgentState> {
+
+    await streamCallback?.({
+        type: "node_start",
+        node: "aggregator",
+        message: "Aggregating and ranking worker results...",
+    });
+
+    try {
+        const updatedState = { ...state, currentStep: "aggregator_running" };
+
+        // Set up markdown manager with requestId-based path BEFORE
+        // reading — see function docstring above for why this is required.
+        if (updatedState.requestId) {
+            console.log(`\n📁 Configuring markdown manager for request: ${updatedState.requestId}`);
+            setMarkdownManager(updatedState.requestId);
+        }
+
+        if (updatedState.markdownFiles.length === 0) {
+            console.log("  ⚠️  No markdown files to aggregate");
+            const finalState = updateStateFromAggregator(updatedState, { filepath: null, result_count: 0 });
+
+            await streamCallback?.({
+                type: "node_complete",
+                node: "aggregator",
+                message: "Aggregator complete: no results to aggregate",
+                details: { resultCount: 0 },
+            });
+
+            return finalState;
+        }
+
+        const result = await aggregateResults(
+            updatedState.markdownFiles,
+            updatedState.userQuery,
+            updatedState.preprocessor_entity_details,
+            updatedState.preprocessor_predicate_details,
+            updatedState.preprocessor_chunk_texts,
+            updatedState.preprocessor_community_labels
+        );
+
+        let finalState = updateStateFromAggregator(updatedState, result);
+
+        // Persist this turn's aggregated content to S3, so a LATER turn's
+        // follow-up question can reuse it without re-running retrieval
+        // (see classifyAndExpandNode / runMultiAgentWorkflow's
+        // skip-retrieval branch). Best-effort: requires both a successful
+        // local aggregation (result.filepath set) and chatSessionId/
+        // chatTime having been threaded through from index.ts — silently
+        // skipped (aggregatedS3Path stays null) otherwise, never blocks
+        // or fails this turn's own answer.
+        if (result.filepath && updatedState.chatSessionId && updatedState.chatTime) {
+            const s3Key = await uploadAggregatedFile(
+                result.filepath,
+                updatedState.chatSessionId,
+                updatedState.chatTime
+            );
+            if (s3Key) {
+                finalState = { ...finalState, aggregatedS3Path: s3Key };
+            }
+        }
+
+        console.log(`\n✅ Aggregator complete:\n   - Input files: ${updatedState.markdownFiles.length}\n   - Unique results: ${finalState.aggregatedResultCount}\n   - Output file: ${finalState.aggregatedFilepath || "(none — no results)"}\n   - S3 path: ${finalState.aggregatedS3Path || "(not persisted)"}`);
+
+        await streamCallback?.({
+            type: "node_complete",
+            node: "aggregator",
+            message: `Aggregator complete: ${finalState.aggregatedResultCount} unique results`,
+            details: {
+                resultCount: finalState.aggregatedResultCount,
+                filepath: finalState.aggregatedFilepath,
+            },
+        });
+
+        return finalState;
+    } catch (error) {
+        console.error(`\n❌ Aggregator error: ${error}`);
+
+        return {
+            ...state,
+            status: "error",
+            error: `Aggregator failed: ${error instanceof Error ? error.message : String(error)}`,
+            currentStep: "aggregator_error",
+        };
+    }
+}
+
+/**
+ * Decision node after aggregator. Errors end the workflow; otherwise
+ * always proceed to synthesizer — even a zero-result aggregation needs
+ * the synthesizer's no-results response (see synthesizerNode /
+ * SynthesizerAgent.synthesizeAnswer's noResultsResponse).
+ *
+ * @param state - Current workflow state
+ * @returns Next node name or "END"
+ */
+export function shouldContinueAfterAggregator(state: MultiAgentState): string {
+    if (state.status === "error") {
+        console.log("⚠️  Error detected, ending workflow");
+        return "END";
+    }
+
     return "synthesizer";
 }
 
 /**
  * Synthesizer node: Generate final answer.
- * 
- * Uses the SynthesizerAgent to read query results from markdown files
- * and generate a comprehensive natural language answer.
- * 
+ *
+ * Uses the SynthesizerAgent to read the aggregator's single ranked,
+ * deduplicated, community-grouped markdown file (state.aggregatedFilepath)
+ * and generate a comprehensive natural language answer. UNLIKE the
+ * previous architecture, this node does NOT call setMarkdownManager —
+ * synthesizer.ts reads aggregatedFilepath directly via fs.readFile, with
+ * no dependency on markdown-tools.ts's manager singleton at all.
+ *
+ * Uses the SynthesizerAgent to read the aggregator's single ranked,
+ * deduplicated, community-grouped markdown file (state.aggregatedFilepath)
+ * and generate a comprehensive natural language answer. UNLIKE the
+ * previous architecture, this node does NOT call setMarkdownManager —
+ * synthesizer.ts reads aggregatedFilepath directly via fs.readFile, with
+ * no dependency on markdown-tools.ts's manager singleton at all.
+ *
  * @param state - Current workflow state
  * @param streamCallback - Optional callback for streaming progress updates
+ * @param chatHistoryPromise - In-flight chat-history fetch (see index.ts's
+ *   fetchChatContext), started before the workflow began and awaited HERE
+ *   for the first time — this is the one place that actually needs the
+ *   resolved history, so it's the one place that pays for waiting on it,
+ *   by which point (after preprocessor/orchestrator/workers/aggregator
+ *   have all run) the fetch has almost certainly already finished in the
+ *   background. Falls back to state.chatHistory (already resolved, or [])
+ *   if no promise was given — keeps back-compat callers working.
  * @returns Updated state with final answer
  */
 export async function synthesizerNode(
     state: MultiAgentState,
-    streamCallback?: StreamCallback
+    streamCallback?: StreamCallback,
+    chatHistoryPromise?: Promise<ChatTurn[]>
 ): Promise<MultiAgentState> {
-    console.log("\n" + "=".repeat(60));
-    console.log("📝 SYNTHESIZER AGENT");
-    console.log("=".repeat(60));
 
     const synthesizerErrors: ToolCallError[] = [];
 
@@ -634,25 +891,27 @@ export async function synthesizerNode(
     try {
         const updatedState = { ...state, currentStep: "synthesizer_running" };
 
-        // Set up markdown manager with requestId-based path
-        if (state.requestId) {
-            console.log(`\n📁 Configuring markdown manager for request: ${state.requestId}`);
-            setMarkdownManager(state.requestId);
-        }
+        // Validate we have data to synthesize. aggregatedFilepath being
+        // null is the AUTHORITATIVE no-results signal (the aggregator
+        // never writes a file when it found zero results) — this check is
+        // for logging/error-tracking purposes only; synthesizer.ts's own
+        // synthesizeAnswer already handles a null aggregatedFilepath
+        // correctly by returning its no-results response, so this is not
+        // a short-circuit, just additional diagnostic context.
+        if (!updatedState.aggregatedFilepath) {
+            console.warn(`\n⚠️  No aggregated results to synthesize:`);
+            console.warn(`   - Aggregated filepath: none`);
+            console.warn(`   - Total worker results: ${updatedState.totalResultsCount}`);
+            console.warn(`   - This might indicate upstream worker/aggregator issues, or a genuine no-data answer`);
 
-        // Validate we have data to synthesize
-        if (state.markdownFiles.length === 0 && state.totalResultsCount === 0) {
-            console.warn(`\n⚠️  No results to synthesize:`);
-            console.warn(`   - Markdown files: 0`);
-            console.warn(`   - Total results: 0`);
-            console.warn(`   - This might indicate upstream worker failures`);
-            
-            // Check if we had strategies but no results
-            if (state.strategies.length > 0) {
+            if (updatedState.strategies.length > 0 && updatedState.totalResultsCount > 0) {
+                // Strategies ran AND produced results, but the aggregator
+                // still found nothing usable — worth flagging distinctly
+                // from "no strategies ran at all".
                 synthesizerErrors.push({
                     toolName: "synthesizer_input_validation",
                     errorType: ToolErrorType.EMPTY_RESULT,
-                    errorMessage: `No worker results available despite ${state.strategies.length} strategies`,
+                    errorMessage: `Aggregator produced no output despite ${updatedState.totalResultsCount} worker results`,
                     timestamp: new Date().toISOString(),
                     step: "synthesizer",
                 });
@@ -667,36 +926,36 @@ export async function synthesizerNode(
             0.3 // temperature for synthesis
         );
 
-        // Run synthesizer
-        console.log(`\n🔄 Running synthesizer agent with model: ${state.llmModelSynthesizer}`);
+        // Resolve chat history HERE — the first and only point that
+        // actually awaits the fetch index.ts kicked off before the
+        // workflow started. By now preprocessor/orchestrator/workers/
+        // aggregator have all already run, so this await is expected to
+        // resolve near-instantly in the common case rather than adding
+        // fresh latency.
+        let resolvedChatHistory = state.chatHistory;
+        if (chatHistoryPromise) {
+            try {
+                resolvedChatHistory = await chatHistoryPromise;
+            } catch (e) {
+                console.error(`\n⚠️  Chat history fetch failed, proceeding without it: ${e}`);
+                resolvedChatHistory = [];
+            }
+        }
+
+        // Run synthesizer — passes aggregatedFilepath (not markdownFiles)
+        // and the resolved chat history. strategies is passed through for
+        // metadata only.
         const result = await synthesizerAgent.synthesizeAnswer(
             state.userQuery,
             state.strategies,
-            state.chatHistory
+            state.aggregatedFilepath,
+            resolvedChatHistory
         );
 
         // Update state with synthesizer results
         const finalState = updateStateFromSynthesizer(updatedState, result);
 
-        console.log(`\n✅ Synthesizer complete:`);
-        console.log(`   - Files read: ${finalState.filesRead}`);
-        
-        // Log details of files read
-        if (result.filesRead && Array.isArray(result.filesRead)) {
-            console.log(`\n📄 Files read by synthesizer:`);
-            result.filesRead.forEach((file: any, index: number) => {
-                console.log(`   ${index + 1}. ${typeof file === 'string' ? file : file.path || file.name || 'unknown'}`);
-                // Log content preview if available
-                if (typeof file === 'object' && file.content) {
-                    const preview = file.content.substring(0, 200).replace(/\n/g, ' ');
-                    console.log(`      Preview: ${preview}${file.content.length > 200 ? '...' : ''}`);
-                }
-            });
-        }
-        
-        console.log(`   - Results analyzed: ${finalState.resultsAnalyzed}`);
-        console.log(`   - Answer quality: ${finalState.synthesisQuality}`);
-        console.log(`   - Tool errors encountered: ${synthesizerErrors.length}`);
+        console.log(`\n✅ Synthesizer complete:\n   - Files read: ${finalState.filesRead}\n   - Results analyzed: ${finalState.resultsAnalyzed}\n   - Answer quality: ${finalState.synthesisQuality}\n   - Tool errors encountered: ${synthesizerErrors.length}`);
 
         // Log warnings if synthesis quality is poor
         if (result.synthesisQuality === "poor") {
@@ -755,7 +1014,45 @@ export async function synthesizerNode(
 export async function runMultiAgentWorkflow(params: {
     userQuery: string;
     requestId?: string;
+    // Generated once in index.ts before the workflow starts — see
+    // state.ts's chatSessionId/chatTime fields for why these must be the
+    // SAME values used later for the S3 upload key and the DynamoDB
+    // persist, not recomputed at each point.
+    chatSessionId?: string;
+    chatTime?: string;
+    /**
+     * DEPRECATED — pre-resolved history, kept only so any caller that
+     * hasn't migrated to chatHistoryPromise still works (e.g. tests
+     * that construct state directly). New callers should use
+     * chatHistoryPromise instead; if both are given, chatHistoryPromise
+     * wins for the synthesizer step.
+     */
     chatHistory?: ChatTurn[];
+    /**
+     * In-flight chat-history fetch (see index.ts's fetchChatContext),
+     * NOT awaited here — only synthesizerNode awaits it, right before
+     * it's actually needed. This lets the fetch (and, on a digest cache
+     * miss, its LLM summarization call) run CONCURRENTLY with
+     * preprocessor/orchestrator/workers/aggregator, none of which read
+     * chat history. state.chatHistory itself starts as [] (or whatever
+     * chatHistory above was, for back-compat callers) and is NOT
+     * updated by this promise — only the local variable passed into
+     * synthesizerNode is. The orchestrator's ReAct fallback path (the
+     * only other consumer of chat history) reads state.chatHistory
+     * synchronously and will see [] if it runs before this promise
+     * resolves — accepted tradeoff, since that path doesn't depend on
+     * conversational context the way the synthesizer does.
+     */
+    chatHistoryPromise?: Promise<ChatTurn[]>;
+    /**
+     * Last few real turns (newest first), AWAITED already by index.ts
+     * before this function is called — used by classifyAndExpandNode to
+     * decide whether the current question is a follow-up that can skip
+     * retrieval entirely. Separate from chatHistory/chatHistoryPromise
+     * above (which serve the SYNTHESIZER's prompt, not this routing
+     * decision) — see index.ts's fetchClassifyLookback.
+     */
+    previousTurns?: PreviousTurnContext[];
     llmProvider?: string;
     llmModelOrchestrator?: string;
     llmModelWorker?: string;
@@ -767,20 +1064,23 @@ export async function runMultiAgentWorkflow(params: {
     neo4jPassword?: string;
     streamCallback?: StreamCallback;
 }): Promise<MultiAgentState> {
-    console.log("\n" + "=".repeat(60));
-    console.log("🚀 MULTI-AGENT KG REASONING WORKFLOW");
-    console.log("=".repeat(60));
-    console.log(`\nUser Query: ${params.userQuery}\n`);
     if (params.requestId) {
-        console.log(`Request ID: ${params.requestId}\n`);
+        console.log(`Request ID: ${params.requestId}\nUserQuery: ${params.userQuery}\nChatSessionId: ${params.chatSessionId}\nChatTime: ${params.chatTime}\n`);
+    } else {
+        console.log(`UserQuery: ${params.userQuery}\nChatSessionId: ${params.chatSessionId}\nChatTime: ${params.chatTime}\n`);
     }
+
+    const llmProvider = params.llmProvider || process.env.REASONING_PROVIDER || "openai";
+    const llmModelPreprocessor = process.env.PREPROCESSING_MODEL || process.env.WORKER_MODEL || "gpt-4o-mini";
 
     // Create initial state
     let state = createInitialState({
         userQuery: params.userQuery,
         requestId: params.requestId,
-        chatHistory: params.chatHistory,
-        llmProvider: params.llmProvider || process.env.REASONING_PROVIDER || "openai",
+        chatSessionId: params.chatSessionId,
+        chatTime: params.chatTime,
+        chatHistory: params.chatHistory || [],
+        llmProvider,
         llmModelOrchestrator: params.llmModelOrchestrator || process.env.ORCHESTRATOR_MODEL || "gpt-4",
         llmModelWorker: params.llmModelWorker || process.env.WORKER_MODEL || "gpt-4",
         llmModelSynthesizer: params.llmModelSynthesizer || process.env.SYNTHESIZER_MODEL || "gpt-4",
@@ -791,8 +1091,87 @@ export async function runMultiAgentWorkflow(params: {
         neo4jPassword: params.neo4jPassword || process.env.NEO4J_PASSWORD,
     });
 
-    // Execute preprocessor
-    state = await preprocessorNode(state, params.streamCallback);
+    // ---- Classify + expand pre-step (runs BEFORE preprocessor, before
+    // any retrieval) ----
+    const classifyResult = await classifyAndExpandNode(
+        params.userQuery,
+        params.previousTurns || [],
+        llmProvider,
+        llmModelPreprocessor
+    );
+    state = { ...state, isFollowupQuery: classifyResult.isFollowupQuery };
+
+    // ---- Skip-retrieval path: follow-up question AND a reusable
+    // previous-turn aggregated file actually exists. Bypass preprocessor/
+    // orchestrator/workers/aggregator entirely and go straight to the
+    // synthesizer with the PREVIOUS turn's content. ----
+    if (classifyResult.reusableAggregatedS3Path) {
+
+        await params.streamCallback?.({
+            type: "node_progress",
+            node: "classify",
+            message: "Detected follow-up question — reusing previous turn's retrieved content",
+        });
+
+        const previousContent = await fetchAggregatedFile(classifyResult.reusableAggregatedS3Path);
+
+        if (previousContent) {
+            // Write the reused content to a fresh local file so
+            // synthesizerNode's normal aggregatedFilepath-reading path
+            // (fs.readFile — see synthesizer.ts) works completely
+            // unchanged; it has no idea this content came from a
+            // previous turn rather than this turn's own aggregator run.
+            const fs = await import("fs/promises");
+            const path = await import("path");
+            const os = await import("os");
+            const tmpDir = params.requestId ? `/tmp/${params.requestId}` : os.tmpdir();
+            await fs.mkdir(tmpDir, { recursive: true });
+            const reusedFilepath = path.join(tmpDir, "reused_previous_turn.md");
+            await fs.writeFile(reusedFilepath, previousContent, "utf-8");
+
+            state = {
+                ...state,
+                skippedRetrieval: true,
+                aggregatedFilepath: reusedFilepath,
+                // This turn produced no NEW aggregated content of its
+                // own — aggregatedS3Path stays null, so persistChatTurn
+                // in index.ts correctly persists nothing new for this
+                // field. A later follow-up to THIS turn will fall back
+                // to the full pipeline (see the no-reusable-path branch
+                // below), which is correct: there's no new content to
+                // chain a second skip onto. aggregatedResultCount stays
+                // at its createInitialState default (0) — skippedRetrieval
+                // is the correct signal that nothing was freshly
+                // aggregated this turn, not a special numeric sentinel
+                // that every other reader of this field would need to
+                // know to special-case.
+                currentStep: "skipped_retrieval",
+            };
+
+            state = await synthesizerNode(state, params.streamCallback, params.chatHistoryPromise);
+
+            console.log(`📊 WORKFLOW SUMMARY (skipped retrieval — follow-up)\nStatus: ${state.status}\nReused content from: ${classifyResult.reusableAggregatedS3Path}`);
+
+            return state;
+        }
+
+        console.warn(
+            "\n⚠️  Follow-up detected but failed to fetch previous turn's content from S3 — " +
+            "falling back to full pipeline"
+        );
+        // Falls through to the normal path below — never block the
+        // request on a fetch failure, just pay the retrieval cost again.
+    }
+
+    // ---- Normal full-pipeline path ----
+    // Execute preprocessor — passes the pre-expanded query from the
+    // classify step (if the classify call succeeded and chat history
+    // existed) so preprocessor.ts skips its own redundant expansion call.
+    state = await preprocessorNode(
+        state,
+        params.streamCallback,
+        classifyResult.expandedQuery || undefined
+    );
 
     // Execute orchestrator
     state = await orchestratorNode(state, params.streamCallback);
@@ -802,6 +1181,17 @@ export async function runMultiAgentWorkflow(params: {
 
     if (nextNode === "END") {
         return state;
+    }
+
+    // No-strategies case: shouldContinueAfterOrchestrator returns
+    // "synthesizer" directly, skipping workers entirely. Route through
+    // "aggregator" instead — aggregatorNode handles an empty
+    // markdownFiles list correctly (produces a clean null/0 no-results
+    // state, see that function), and this keeps the aggregator stage's
+    // logging/streaming consistent regardless of which path got here,
+    // rather than silently skipping a pipeline stage.
+    if (nextNode === "synthesizer") {
+        nextNode = "aggregator";
     }
 
     // Execute workers if needed
@@ -814,28 +1204,34 @@ export async function runMultiAgentWorkflow(params: {
         }
     }
 
+    // Execute aggregator — NEW step, between workers and synthesizer.
+    // Always runs once workers have (even partially) succeeded, including
+    // the orchestrator's "skip workers, go straight to synthesizer"
+    // no-strategies case, where aggregatorNode will simply find zero
+    // markdown files and produce a clean no-results state for the
+    // synthesizer to report correctly.
+    if (nextNode === "aggregator") {
+        state = await aggregatorNode(state, params.streamCallback);
+        nextNode = shouldContinueAfterAggregator(state);
+
+        if (nextNode === "END") {
+            return state;
+        }
+    }
+
     // Execute synthesizer
     if (nextNode === "synthesizer") {
-        state = await synthesizerNode(state, params.streamCallback);
+        state = await synthesizerNode(state, params.streamCallback, params.chatHistoryPromise);
     }
 
     // Print summary
-    console.log("\n" + "=".repeat(60));
-    console.log("📊 WORKFLOW SUMMARY");
-    console.log("=".repeat(60));
-    console.log(`Status: ${state.status}`);
-    console.log(`Execution time: ${state.executionTimeSeconds?.toFixed(2) || 0}s`);
-    console.log(`Strategies executed: ${state.strategies.length}`);
-    console.log(`Total results: ${state.totalResultsCount}`);
-    console.log(`Markdown files created: ${state.markdownFiles.length}`);
+    console.log(`📊 WORKFLOW SUMMARY\n${"=".repeat(60)}\nStatus: ${state.status}\nExecution time: ${state.executionTimeSeconds?.toFixed(2) || 0}s\nStrategies executed: ${state.strategies.length}\nTotal results: ${state.totalResultsCount}\nMarkdown files created: ${state.markdownFiles.length}\nAggregated file: ${state.aggregatedFilepath || "(none)"}`);
 
     if (state.error) {
         console.log(`\n❌ Error: ${state.error}`);
     } else {
         console.log(`\n✅ Answer generated (quality: ${state.synthesisQuality})`);
     }
-
-    console.log("=".repeat(60) + "\n");
 
     return state;
 }

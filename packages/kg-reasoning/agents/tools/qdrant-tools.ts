@@ -90,6 +90,7 @@ interface EvidenceResult {
     id: string;
     query: string;
     score: number;
+    chunk_id: string;
     entities: string[];
     predicates: string[];
     evidence_quote: string;
@@ -130,13 +131,10 @@ class QdrantToolsManager {
 
         // Start initialization
         this.initPromise = (async () => {
-            console.log("[Qdrant] Initializing connection...");
 
             // Fetch credentials from Secrets Manager if not provided
             const url = this.qdrantUrl || await fetchSecret("QDRANT_URL").catch(() => "");
             const apiKey = this.qdrantApiKey || await fetchSecret("QDRANT_API_KEY").catch(() => "");
-
-            console.log(`[Qdrant] Connecting to ${url}`);
 
             // Create client
             this.client = new QdrantClient({
@@ -145,7 +143,6 @@ class QdrantToolsManager {
             });
             this.initialized = true;
 
-            console.log("[Qdrant] ✓ Connection initialized successfully");
         })();
 
         await this.initPromise;
@@ -477,10 +474,25 @@ class QdrantToolsManager {
         const results: EvidenceResult[] = [];
         for (const [queryText, entry] of Object.entries(resultsMap)) {
             for (const point of Object.values(entry.pointsById)) {
+                const pid = String(point.id);
+                // chunk_id resolution order (mirrors qdrant_tools.py::search_evidence
+                // exactly):
+                // 1. an explicit chunk/source reference in the payload, if the
+                //    ingestion pipeline has been updated to store one (e.g. an
+                //    S3 key or document ref) — this is the long-term correct field
+                // 2. fall back to the Qdrant point ID itself, which is stable
+                //    and already unique per evidence record even though it
+                //    carries no inherent ordering for "surrounding" chunks
+                const chunkId =
+                    point.payload?.chunk_id ??
+                    point.payload?.source_id ??
+                    point.payload?.source_ref ??
+                    pid;
                 results.push({
-                    id: String(point.id),
+                    id: pid,
                     query: queryText,
                     score: point.score,
+                    chunk_id: chunkId,
                     entities: point.payload?.entities || [],
                     predicates: point.payload?.predicates || [],
                     evidence_quote: point.payload?.evidence_quote || "",
@@ -559,6 +571,162 @@ class QdrantToolsManager {
             console.warn(`Warning: Failed to query metadata registry: ${e}`);
             return [];
         }
+    }
+
+    /**
+     * Scroll ALL points from metadata_registry and return their raw payloads,
+     * unfiltered and unwrapped (no community_id/metadata nesting).
+     *
+     * Used by the preprocessor's LLM-based community resolution step: every
+     * community metadata record is fetched in one pass and handed to the LLM,
+     * which decides which ones are relevant to the user's query. This avoids
+     * embedding-based search entirely — metadata_registry vectors are not
+     * text embeddings and cannot be used for semantic similarity against a
+     * free-form query.
+     *
+     * Mirrors qdrant_tools.py::get_all_community_metadata exactly — same
+     * unfiltered full-scroll, same flat-payload return shape (each payload
+     * contains at minimum `unique_id`, the community identifier used as the
+     * filter key throughout the pipeline). Deliberately distinct from
+     * getCommunityMetadata above, which wraps each result in a
+     * {community_id, metadata} shape and supports ID-filtered scrolling —
+     * this method exists for the "fetch everything, let the LLM filter"
+     * use case specifically.
+     */
+    async getAllCommunityMetadata(): Promise<Record<string, any>[]> {
+        await this.ensureInitialized();
+        try {
+            const specs = await this.loadRegistrySpecs();
+            const spec = specs["metadata_registry"];
+            if (!spec) {
+                console.warn("Warning: metadata_registry spec not found");
+                return [];
+            }
+
+            const results: Record<string, any>[] = [];
+            let offset: number | null | undefined = 0;
+
+            while (offset !== null && offset !== undefined) {
+                const scrollResult = await this.client!.scroll(spec.collectionName, {
+                    limit: 100,
+                    offset: offset || null,
+                    with_payload: true,
+                    with_vector: false,
+                });
+
+                for (const point of scrollResult.points || []) {
+                    if (point.payload) results.push(point.payload as Record<string, any>);
+                }
+
+                offset = scrollResult.next_page_offset as number | null | undefined;
+            }
+
+            return results;
+        } catch (e) {
+            console.warn(`Warning: Failed to scroll metadata_registry: ${e}`);
+            return [];
+        }
+    }
+
+    /**
+     * Fetch canonical records directly by canonical_id payload filter —
+     * shared implementation for getEntitiesByCanonicalIds/
+     * getPredicatesByCanonicalIds.
+     *
+     * This is a SEPARATE action from getCanonicalEntities/getCanonicalPredicates:
+     * those two embed a RAW name and vector-search the registry, landing on
+     * whichever canonical point is closest — the raw name itself is never
+     * guaranteed to be the same string as the canonical record's own name.
+     * This method instead takes the canonical_id values that search already
+     * produced and fetches those exact canonical records by ID, so the caller
+     * can hold both forms side by side: the raw surface form (from the
+     * name-search call) and the canonical record fetched here directly —
+     * together giving an explicit raw -> (linked) -> canonical mapping rather
+     * than assuming the name-search payload's "name" field alone is sufficient.
+     *
+     * No embedding call — this is a payload filter (canonical_id is an
+     * indexed keyword field on every entity_registry/predicate_registry
+     * point), not a vector search. Mirrors qdrant_tools.py::_get_by_canonical_ids.
+     *
+     * Missing IDs are simply absent from the result (not an error) — callers
+     * should check which IDs they asked for vs. which came back.
+     */
+    private async getByCanonicalIds(
+        registryKey: string,
+        canonicalIds: string[]
+    ): Promise<{ canonical_id: string; name: string; metadata: Record<string, any> }[]> {
+        if (!canonicalIds.length) return [];
+        await this.ensureInitialized();
+
+        const specs = await this.loadRegistrySpecs();
+        const spec = specs[registryKey];
+        if (!spec) {
+            console.warn(`Warning: ${registryKey} spec not found`);
+            return [];
+        }
+
+        try {
+            const scrollResult = await this.client!.scroll(spec.collectionName, {
+                filter: {
+                    must: [{ key: "canonical_id", match: { any: canonicalIds } }],
+                },
+                limit: canonicalIds.length,
+                with_payload: true,
+            });
+
+            return (scrollResult.points || []).map((point: any) => {
+                const payload = point.payload || {};
+                return {
+                    canonical_id: payload.canonical_id || "",
+                    name: payload.name || "",
+                    // name_en: English translation of the canonical name,
+                    // if the registry payload actually has one — read
+                    // defensively (falls back to "" rather than
+                    // duplicating `name`) since whether this field exists
+                    // depends on the live Qdrant schema, not something
+                    // verifiable from this codebase alone. Threaded
+                    // through to preprocessor.ts's CanonicalDetail and
+                    // from there into aggregator.ts's canonical link
+                    // lines (see canonicalLinkLines), which render
+                    // "raw [raw_en] -> (linked) -> canonical [canonical_en]"
+                    // when translations are present.
+                    name_en: payload.name_en || "",
+                    metadata: payload,
+                };
+            });
+        } catch (e) {
+            console.warn(`Warning: getByCanonicalIds filter failed on ${registryKey}: ${e}`);
+            return [];
+        }
+    }
+
+    /**
+     * Fetch canonical entity records directly by canonical_id.
+     *
+     * This is the second of the two lookups the preprocessor needs for
+     * raw -> canonical linkage: getCanonicalEntities (name search) gives you
+     * the canonical_id a raw name resolved to; this method fetches that
+     * canonical entity's own record (its actual canonical name, which can
+     * differ in wording from the raw surface form even though they're
+     * semantically close).
+     */
+    async getEntitiesByCanonicalIds(
+        canonicalIds: string[]
+    ): Promise<{ canonical_id: string; name: string; metadata: Record<string, any> }[]> {
+        return this.getByCanonicalIds("entity_registry", canonicalIds);
+    }
+
+    /**
+     * Fetch canonical predicate records directly by canonical_id.
+     *
+     * Same purpose as getEntitiesByCanonicalIds, for predicates — these are
+     * the canonical relationship types Neo4j edges use, which can differ in
+     * wording from the raw extracted predicate phrase.
+     */
+    async getPredicatesByCanonicalIds(
+        canonicalIds: string[]
+    ): Promise<{ canonical_id: string; name: string; metadata: Record<string, any> }[]> {
+        return this.getByCanonicalIds("predicate_registry", canonicalIds);
     }
 
     /**

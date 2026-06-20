@@ -1,23 +1,64 @@
 /**
  * PreProcessor agent for multi-agent reasoning system.
  *
- * Runs a deterministic 9-step pipeline before the orchestrator:
+ * TS port of preprocessor.py — runs a deterministic pipeline before the
+ * orchestrator, in this exact order:
  * 1. Query expansion (fast LLM)
- * 2-3. Evidence search (dense via QdrantToolsManager)
- * 4. Source structuring (indexed entity/predicate lists per evidence point)
- * 5. LLM filtering (return index-only selection)
- * 6. Restructure lists by LLM-selected indices
- * 7-8. Canonical ID lookup (embed + query entity/predicate registries) — parallel
- * 9. Assemble output with query type classification
+ * 2. Evidence search + community metadata fetch — IN PARALLEL (two
+ *    independent Qdrant calls, neither depends on the other's result)
+ * 3. LLM resolves which community_id(s) from the metadata are relevant
+ * 4. HARD FILTER: drop every evidence point whose community_id is not in
+ *    the resolved set, BEFORE any further LLM call sees it
+ * 5. Source structuring (indexed entity/predicate lists per surviving
+ *    evidence point, grouped by community_id)
+ * 6. Stage A — LLM filters evidence points using BOTH the quote text AND
+ *    the community_id together (not quote alone)
+ * 7. Stage B — LLM filters entities/predicates from the surviving
+ *    evidence, again scoped per-community-group, against query +
+ *    community_id
+ * 8. Canonical ID lookup (raw entity/predicate names -> canonical_id,
+ *    preserving the raw->canonical linkage) — runs in parallel with step 9
+ * 9. S3 chunk fetch: for every surviving evidence point's (community_id,
+ *    chunk_id), fetch the actual source chunk text from S3 — NOT Qdrant
+ * 10. Assemble output with query type classification
+ *
+ * WHY COMMUNITY RESOLUTION HAPPENS BEFORE ANY EVIDENCE FILTERING:
+ * Community metadata and evidence are two unrelated Qdrant collections,
+ * fetched concurrently so neither blocks the other. Once both are back,
+ * community_id becomes a HARD gate: evidence from communities the LLM
+ * didn't resolve as relevant is dropped entirely before Stage A ever sees
+ * it. This is different from "tag and let the LLM weigh it" — a
+ * community-scoped question (e.g. "What happens in หมู่ 2?") should never
+ * let a topically-similar passage from หมู่ 5 leak through just because
+ * its text looked relevant in isolation.
+ *
+ * WHY TWO LLM CALLS INSTEAD OF ONE (Stage A / Stage B):
+ * Stage A (evidence selection) decides relevance per PASSAGE using quote
+ * text + community_id. Stage B (entity/predicate filtering) only runs over
+ * passages Stage A already kept, and decides relevance per
+ * ENTITY/PREDICATE INDEX using explicit criteria plus the same
+ * community_id signal, grouped by community so the model never has to
+ * cross-reason between unrelated villages in a single judgment.
+ *
+ * WHY S3, NOT QDRANT, FOR CHUNK TEXT:
+ * Qdrant's evidence_registry only stores a short evidence_quote excerpt —
+ * the sentence the entity/predicate was extracted from, not the full
+ * source chunk. The actual chunk file lives in S3, keyed by the SAME
+ * community_id and chunk_id that the surviving evidence points already
+ * carry. This step reads it directly via chunk-tools.fetchS3Chunks — no
+ * LLM, no extra Qdrant call.
  */
 
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 
 import { getReasoningLLM } from "../utils/model-setup";
 import { getManager } from "./tools/qdrant-tools";
+import { fetchS3Chunks, ChunkRef } from "./tools/chunk-tools";
 import {
     QUERY_EXPANSION_SYSTEM_PROMPT,
-    SOURCE_FILTER_SYSTEM_PROMPT,
+    SOURCE_SELECTION_SYSTEM_PROMPT,
+    ENTITY_PREDICATE_FILTER_SYSTEM_PROMPT,
+    COMMUNITY_FILTER_SYSTEM_PROMPT,
 } from "../prompts/preprocessor-prompts";
 
 // ---------------------------------------------------------------------------
@@ -25,18 +66,61 @@ import {
 // ---------------------------------------------------------------------------
 const COMMUNITY_KEYWORDS = /moo\s*\d|หมู่\s*\d|village|community|หมู่บ้าน|ชุมชน/i;
 
+// Chunk-cap tokenizer — same word-tokenizer style as aggregator.ts's own
+// tokenizer (kept duplicated, not imported: preprocessor.ts runs
+// conceptually upstream of aggregator.ts, and importing
+// "downstream-to-upstream" would be a backwards dependency for a few lines
+// of regex logic, mirroring preprocessor.py's own justification for the
+// same duplication).
+const CHUNK_CAP_WORD_RE = /[a-zA-Z0-9ก-๙]+/gu;
+
+function chunkCapTokenize(text: string): Set<string> {
+    const matches = (text || "").toLowerCase().match(CHUNK_CAP_WORD_RE) || [];
+    return new Set(matches);
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-interface PreProcessorOutput {
+export interface CanonicalDetail {
+    name: string;
+    // English translation of the canonical name, when the registry
+    // payload actually has one — see qdrant-tools.ts's getByCanonicalIds.
+    // Empty string when absent; never fabricated or duplicated from name.
+    name_en: string;
+    score: number;
+    raw_names: string[];
+}
+
+export interface ChunkDetail {
+    score: number | null;
+    community_id: string | null;
+    quote: string;
+}
+
+export interface ChunkTextEntry {
+    community_id: string | null;
+    text: string;
+    s3_key?: string;
+    error?: string;
+}
+
+export interface PreProcessorOutput {
     expanded_query: string;
     entity_ids: string[];
     predicate_ids: string[];
     community_ids: string[];
-    entity_details: Record<string, { name: string; score: number; query: string }>;
-    predicate_details: Record<string, { name: string; score: number; query: string }>;
-    evidence_ids: string[];
+    community_labels: Record<string, string>;
+    entity_details: Record<string, CanonicalDetail>;
+    predicate_details: Record<string, CanonicalDetail>;
+    entities_by_community: Record<string, string[]>;
+    predicates_by_community: Record<string, string[]>;
+    raw_entity_names: string[];
+    raw_predicate_names: string[];
+    chunk_ids: string[];
+    chunk_details: Record<string, ChunkDetail>;
+    chunk_texts: Record<string, ChunkTextEntry>;
     query_type: "pathing" | "exploration" | "community" | "general";
     needs_pathing: boolean;
     needs_community: boolean;
@@ -47,17 +131,20 @@ interface SourceEntry {
     predicates: string[];
     _raw_entities: string[];
     _raw_predicates: string[];
-    // FIX 5: store per-source so restructureByIndices never uses positional
-    // indexing into the deduplicated communityIds list.
     _community_id: string | null;
-    // Qdrant point id of the evidence hit this source came from, retained so
-    // the filtered evidence ids can be surfaced for persistence.
-    _evidence_id: string | null;
-    // Evidence quote carried per-source so the filter LLM has grounding context
-    // for the bare entity/predicate names. Predicates are plain strings here,
-    // so the quote lives at the source level, not on each predicate.
-    _evidence_quote: string;
-    _evidence_quote_en: string;
+    _chunk_id: string | null;
+    _score: number | null;
+    _quote: string;
+}
+
+interface RestructureResult {
+    entities: string[];
+    predicates: string[];
+    communities: string[];
+    chunkIds: string[];
+    chunkDetails: Record<string, ChunkDetail>;
+    rawEntitiesByCommunity: Record<string, string[]>;
+    rawPredicatesByCommunity: Record<string, string[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -75,78 +162,191 @@ export class PreProcessor {
         this.llmModel = llmModel || process.env.PREPROCESSING_MODEL || process.env.WORKER_MODEL || "gpt-4o-mini";
     }
 
+    private async getLLM() {
+        if (!this.llm) {
+            this.llm = await getReasoningLLM(this.llmProvider, this.llmModel, 0.1);
+        }
+        return this.llm;
+    }
+
+    private getQdrantManager() {
+        if (!this.qdrantManager) {
+            this.qdrantManager = getManager();
+        }
+        return this.qdrantManager;
+    }
+
     // ------------------------------------------------------------------
     // Public entry point
     // ------------------------------------------------------------------
 
-    async run(userQuery: string): Promise<PreProcessorOutput> {
-        // Step 1 – expand
-        const expanded = await this.expandQuery(userQuery);
-        console.log(`  📝 Expanded query: ${expanded.substring(0, 120)}...`);
+    /**
+     * @param userQuery - Original user question
+     * @param preExpandedQuery - Optional, already-expanded query from
+     *   multi-agent-workflow.ts's classifyAndExpandNode, which now runs
+     *   BEFORE the preprocessor and combines query expansion with
+     *   follow-up classification in one LLM call. When provided, Step 1
+     *   below is skipped entirely — there's no reason to pay for and run
+     *   a second, redundant expansion call producing the same result.
+     *   When omitted (e.g. a caller that hasn't gone through that
+     *   pre-step), the preprocessor falls back to expanding it itself,
+     *   exactly as before.
+     */
+    async run(userQuery: string, preExpandedQuery?: string): Promise<PreProcessorOutput> {
+        // Step 1 – expand (skipped if already done upstream)
+        const expanded = preExpandedQuery || await this.expandQuery(userQuery);
+        if (preExpandedQuery) {
+            console.log(`  📝 Using pre-expanded query from classify+expand step: ${expanded.substring(0, 120)}...`);
+        } else {
+            console.log(`  📝 Expanded query: ${expanded.substring(0, 120)}...`);
+        }
 
-        // Steps 2-3 – evidence search
-        const evidence = await this.searchEvidence(expanded);
-        console.log(`  🔎 Evidence points: ${evidence.length}`);
+        // Step 2 – evidence search AND community metadata fetch, IN PARALLEL.
+        // Neither depends on the other's output — evidence search needs
+        // only the expanded query embedding, metadata fetch is a plain
+        // scroll over metadata_registry.
+        const [evidenceResult, allMetadataResult] = await Promise.all([
+            this.searchEvidence(expanded),
+            this.getQdrantManager().getAllCommunityMetadata(),
+        ]);
+        let evidence = evidenceResult;
+        const allMetadata: Record<string, any>[] = allMetadataResult;
         if (!evidence.length) {
             return this.emptyResult(expanded);
         }
 
-        // Step 4 – structure sources
-        const { sources, communityIds } = this.structureSources(evidence);
-        console.log(`  📋 Structured ${Object.keys(sources).length} sources, ${communityIds.length} communities`);
+        // Build a community_id -> human-readable label map from the SAME
+        // metadata fetch used for resolution — no extra Qdrant call. This
+        // is what lets the aggregator/synthesizer refer to "Village 2"
+        // instead of the opaque internal community_id string, and is the
+        // only reliable way to connect a user's "village 1"/"village 2"
+        // phrasing to the right community_id, since internal IDs like
+        // หมู่-1_village-1 vs หมู่-2_village2 have inconsistent formatting
+        // (note the missing hyphen before "2") that an LLM can plausibly
+        // misread.
+        const communityLabels = this.buildCommunityLabels(allMetadata);
 
-        // Steps 5-6 – filter with LLM
-        let filteredEntities: string[];
-        let filteredPredicates: string[];
-        let filteredCommunities: string[];
-        let filteredEvidenceIds: string[];
+        // Step 3 – LLM resolves which community_id(s) are relevant
+        const resolvedCommunityIds = await this.resolveCommunityIds(userQuery, allMetadata);
 
-        try {
-            const filterResult = await this.filterWithLLM(userQuery, expanded, sources);
-            const restructured = this.restructureByIndices(sources, filterResult);
-            filteredEntities = restructured.entities;
-            filteredPredicates = restructured.predicates;
-            filteredCommunities = restructured.communities;
-            filteredEvidenceIds = restructured.evidenceIds;
-            console.log(`  🎯 Filtered: ${filteredEntities.length} entities, ${filteredPredicates.length} predicates, ${filteredEvidenceIds.length} evidence`);
-        } catch (e) {
-            // Inclusive fallback: use everything from evidence
-            console.log(`  ⚠️  LLM filter failed (${e}), using all evidence items`);
-            const allItems = this.allFromSources(sources, communityIds);
-            filteredEntities = allItems.entities;
-            filteredPredicates = allItems.predicates;
-            filteredCommunities = allItems.communities;
-            filteredEvidenceIds = allItems.evidenceIds;
+        // Step 4 – HARD FILTER: drop evidence from non-relevant communities
+        // before any further LLM call sees it. resolvedCommunityIds is
+        // empty only when resolution itself failed — in that case skip the
+        // filter rather than dropping everything, since an empty set there
+        // means "couldn't determine", not "nothing is relevant".
+        if (resolvedCommunityIds.length > 0) {
+            const allowed = new Set(resolvedCommunityIds);
+            evidence = evidence.filter((e: any) => allowed.has(e.community_id));
+            if (!evidence.length) {
+                console.log("  ⚠️  No evidence left after community filtering");
+                return this.emptyResult(expanded);
+            }
+        } else {
+            console.log("  ⚠️  Community resolution returned nothing — skipping hard filter");
         }
 
-        if (!filteredEntities.length && !filteredPredicates.length) {
-            console.log("  ⚠️  No entities or predicates after filtering");
+        // Step 5 – structure sources, grouped by community_id
+        const { sources, communityIds } = this.structureSources(evidence);
+
+        // Step 6 – Stage A: evidence-point selection using quote +
+        // community_id together
+        let selectedKeys: string[];
+        try {
+            selectedKeys = await this.selectSources(userQuery, sources);
+        } catch (e) {
+            // Inclusive fallback: treat every source as selected so Stage B
+            // still runs over everything rather than losing all evidence.
+            console.log(`  ⚠️  Source selection failed (${e}), keeping all sources`);
+            selectedKeys = Object.keys(sources);
+        }
+
+        if (!selectedKeys.length) {
+            console.log("  ⚠️  No sources selected as relevant");
             return this.emptyResult(expanded);
         }
 
-        // Steps 7-8 – canonical ID lookup (parallel)
-        const [entityResult, predicateResult] = await Promise.all([
+        const selectedSources: Record<string, SourceEntry> = {};
+        for (const key of selectedKeys) selectedSources[key] = sources[key];
+
+        // Step 7 – Stage B: entity/predicate filtering, grouped per
+        // community, scoped to selected sources only
+        let restructured: RestructureResult;
+        try {
+            const filterResult = await this.filterEntitiesPredicates(userQuery, selectedSources);
+            restructured = this.restructureByIndices(selectedSources, filterResult, communityIds);
+        } catch (e) {
+            // Inclusive fallback: use everything from the SELECTED sources
+            // (not all sources — Stage A's selection still holds even if
+            // Stage B's LLM call fails).
+            console.log(`  ⚠️  Entity/predicate filter failed (${e}), using all items from selected sources`);
+            restructured = this.allFromSources(selectedSources, communityIds);
+        }
+
+        const {
+            entities: filteredEntities,
+            predicates: filteredPredicates,
+            communities: filteredCommunities,
+        } = restructured;
+        let chunkIds = restructured.chunkIds;
+        const chunkDetails = restructured.chunkDetails;
+        const rawEntitiesByCommunity = restructured.rawEntitiesByCommunity;
+        const rawPredicatesByCommunity = restructured.rawPredicatesByCommunity;
+
+        if (!filteredEntities.length && !filteredPredicates.length && !chunkIds.length) {
+            console.log("  ⚠️  No entities, predicates, or chunks after filtering");
+            return this.emptyResult(expanded);
+        }
+
+        // Cap chunk_ids per community BEFORE the S3 fetch — avoids wasted
+        // S3 calls for chunks that would get cut later anyway, and keeps
+        // downstream context size bounded regardless of how many
+        // communities a query spans.
+        chunkIds = this.capChunksPerCommunity(chunkIds, chunkDetails, userQuery);
+
+        // Step 8-9 – canonical ID lookup AND S3 chunk text fetch, IN
+        // PARALLEL. Canonicalization (Qdrant) and chunk text retrieval (S3)
+        // touch different backends and neither depends on the other's
+        // result, so there's no reason to serialize them.
+        const [entityResult, predicateResult, chunkTexts] = await Promise.all([
             this.lookupEntities(filteredEntities),
             this.lookupPredicates(filteredPredicates),
+            this.fetchS3ChunkTexts(chunkIds, chunkDetails),
         ]);
         const entityIds = entityResult.ids;
         const entityDetails = entityResult.details;
         const predicateIds = predicateResult.ids;
         const predicateDetails = predicateResult.details;
 
-        console.log(`  🔗 Resolved: ${entityIds.length} entity IDs, ${predicateIds.length} predicate IDs`);
+        // Step 9.5 – per-community canonical resolution, for comparison
+        // queries (2+ communities). Reuses the SAME entityDetails/
+        // predicateDetails produced above — these already carry rawNames
+        // per canonical_id, so building the per-community grouping is a
+        // local lookup, not a second batch of Qdrant calls.
+        const entitiesByCommunity = PreProcessor.groupCanonicalIdsByCommunity(rawEntitiesByCommunity, entityDetails);
+        const predicatesByCommunity = PreProcessor.groupCanonicalIdsByCommunity(rawPredicatesByCommunity, predicateDetails);
 
-        // Step 9 – assemble output
-        return this.buildOutput(
+        // Step 10 – assemble output
+        return this.buildOutput({
             userQuery,
-            expanded,
+            expandedQuery: expanded,
             entityIds,
             entityDetails,
             predicateIds,
             predicateDetails,
-            filteredCommunities,
-            filteredEvidenceIds
-        );
+            communityIds: filteredCommunities,
+            communityLabels,
+            chunkIds,
+            chunkDetails,
+            chunkTexts,
+            entitiesByCommunity,
+            predicatesByCommunity,
+            // Pass the FULL raw filtered lists, not just the subset that
+            // resolved to a canonical_id above threshold. A raw name can
+            // fail canonical resolution yet still be exactly what's stored
+            // verbatim in evidence_registry.
+            allFilteredRawEntities: filteredEntities,
+            allFilteredRawPredicates: filteredPredicates,
+        });
     }
 
     // ------------------------------------------------------------------
@@ -164,7 +364,7 @@ export class PreProcessor {
     }
 
     // ------------------------------------------------------------------
-    // Steps 2-3 – Evidence Search
+    // Step 2 – Evidence Search
     // ------------------------------------------------------------------
 
     private async searchEvidence(expandedQuery: string): Promise<any[]> {
@@ -173,9 +373,116 @@ export class PreProcessor {
     }
 
     // ------------------------------------------------------------------
-    // Step 4 – Source Structuring
+    // Step 3 – Community ID Resolution
     // ------------------------------------------------------------------
 
+    /**
+     * Build community_id (unique_id) -> human-readable label from
+     * metadata_registry records, so the synthesizer never has to infer
+     * "Village 1" from an opaque internal ID string like หมู่-1_village-1.
+     *
+     * Tries several plausible field names defensively since the exact
+     * metadata_registry schema beyond unique_id isn't pinned down in one
+     * place — location_village/location_moo were named as examples in
+     * COMMUNITY_FILTER_SYSTEM_PROMPT's own description ("descriptive
+     * fields such as ... etc."), not a guaranteed complete or exact field
+     * list. Falls back to the unique_id itself if no descriptive field is
+     * found, so a label always exists even when metadata is sparse.
+     */
+    private buildCommunityLabels(allMetadata: Record<string, any>[]): Record<string, string> {
+        const labels: Record<string, string> = {};
+        const labelFieldCandidates = [
+            "location_village", "location_moo", "village_name", "village",
+            "moo", "document_title", "name", "title",
+        ];
+
+        for (const payload of allMetadata || []) {
+            const uid = payload?.unique_id;
+            if (!uid) continue;
+
+            const parts: string[] = [];
+            for (const field of labelFieldCandidates) {
+                const value = payload[field];
+                if (value && !parts.includes(String(value))) {
+                    parts.push(String(value));
+                }
+                if (parts.length >= 2) {
+                    // Two descriptive fields (e.g. village + moo number) is
+                    // usually enough to be unambiguous without making the
+                    // label unwieldy; stop once we have that much.
+                    break;
+                }
+            }
+
+            labels[uid] = parts.length > 0 ? parts.join(" / ") : uid;
+        }
+
+        return labels;
+    }
+
+    /**
+     * Let the LLM decide which community_ids (unique_ids) are relevant.
+     *
+     * Returns an empty array on any failure. The caller in run() treats an
+     * empty array as "resolution failed, skip the hard filter" rather than
+     * "nothing is relevant" — those are different situations and must not
+     * be conflated, since the latter would wipe out all evidence.
+     */
+    private async resolveCommunityIds(
+        userQuery: string,
+        allMetadata: Record<string, any>[]
+    ): Promise<string[]> {
+        if (!allMetadata.length) return [];
+
+        try {
+            // Build a compact summary for the LLM: only include fields that
+            // help identify the community; drop empty strings to keep the
+            // prompt tight.
+            const summaries = allMetadata.map((payload) => {
+                const summary: Record<string, any> = {};
+                for (const [k, v] of Object.entries(payload)) {
+                    if (v && k !== "vector") summary[k] = v;
+                }
+                return summary;
+            });
+
+            const humanMsg =
+                `User Query: ${userQuery}\n\n` +
+                `Community Records:\n` +
+                `${JSON.stringify(summaries, null, 2)}`;
+
+            const messages = [
+                new SystemMessage({ content: COMMUNITY_FILTER_SYSTEM_PROMPT }),
+                new HumanMessage({ content: humanMsg }),
+            ];
+
+            const llm = await this.getLLM();
+            const response = await llm.invoke(messages);
+            const parsed = this.parseJsonResponse(response.content as string);
+            const uniqueIds = parsed?.relevant_unique_ids;
+
+            if (!Array.isArray(uniqueIds)) return [];
+
+            return uniqueIds.filter((uid: any) => typeof uid === "string" && uid);
+        } catch (e) {
+            console.log(`  ⚠️  Community ID resolution failed (${e}), skipping restriction`);
+            return [];
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Step 5 – Source Structuring
+    // ------------------------------------------------------------------
+
+    /**
+     * Build indexed source structure and collect community IDs.
+     *
+     * No community filtering happens here anymore — run() already applied
+     * the hard community filter (Step 4) before calling this, so every
+     * evidence point handed in has already passed that gate. This method
+     * just indexes what survived and records which community_ids are
+     * present, in evidence order, for grouping in Stage A/B prompts.
+     */
     private structureSources(
         evidence: any[]
     ): { sources: Record<string, SourceEntry>; communityIds: string[] } {
@@ -186,19 +493,29 @@ export class PreProcessor {
             const point = evidence[i];
             const entities: string[] = point.entities || [];
             const predicates: string[] = point.predicates || [];
-            const cid = point.community_id;
+            const cid = point.community_id ?? null;
+            const chunkId = point.chunk_id ?? null;
 
             sources[`source_${i}`] = {
                 entities: entities.map((e: string, j: number) => `${j}. ${e}`),
                 predicates: predicates.map((p: string, j: number) => `${j}. ${p}`),
                 _raw_entities: entities,
                 _raw_predicates: predicates,
-                // FIX 5: store community_id directly so restructureByIndices
-                // can read it without positional indexing into communityIds.
-                _community_id: cid ?? null,
-                _evidence_id: point.id ?? null,
-                _evidence_quote: point.evidence_quote ?? "",
-                _evidence_quote_en: point.evidence_quote_en ?? "",
+                // Store community_id directly on each source so downstream
+                // methods can read it without positional indexing into the
+                // deduplicated communityIds list.
+                _community_id: cid,
+                // Store the chunk_id so a relevant source's raw text stays
+                // reachable via the S3 fetch step even after entities/
+                // predicates have been extracted from it.
+                _chunk_id: chunkId,
+                _score: point.score ?? null,
+                // The actual quote text — shown to Stage A's source-selection
+                // prompt alongside community_id. Prefer the English
+                // translation when present since it's typically shorter and
+                // the LLM reasons over it more reliably; fall back to the
+                // original-language quote if no translation exists.
+                _quote: point.evidence_quote_en || point.evidence_quote || "",
             };
             if (cid && !communityIds.includes(cid)) {
                 communityIds.push(cid);
@@ -209,51 +526,145 @@ export class PreProcessor {
     }
 
     // ------------------------------------------------------------------
-    // Step 5 – LLM Filtering
+    // Step 6 – Stage A: Evidence Selection (numbered passages + community_id -> relevant numbers)
     // ------------------------------------------------------------------
 
-    private async filterWithLLM(
+    /**
+     * Ask the LLM which evidence passages are relevant, by number, using
+     * BOTH the quote text and the passage's community_id.
+     *
+     * Each source is shown as a numbered quote tagged with its
+     * community_id — no entity/predicate lists yet, since deciding which
+     * of those matter is Stage B's job and only applies to sources that
+     * survive this triage.
+     */
+    private async selectSources(
         userQuery: string,
-        expandedQuery: string,
         sources: Record<string, SourceEntry>
-    ): Promise<any> {
-        // Build the per-source payload sent to the filter LLM. community_id and
-        // the evidence_quote give the model grounding context for the bare
-        // entity/predicate names. (Predicates are plain strings here, so the
-        // quote is attached at the source level, not per-predicate.)
-        const cleanSources: Record<string, any> = {};
-        for (const [key, val] of Object.entries(sources)) {
-            cleanSources[key] = {
-                community_id: val._community_id,
-                evidence_quote: val._evidence_quote,
-                evidence_quote_en: val._evidence_quote_en,
-                entities: val.entities,
-                predicates: val.predicates,
-            };
-        }
+    ): Promise<string[]> {
+        const sourceKeys = Object.keys(sources);
 
-        const sourcesJson = JSON.stringify(cleanSources, null, 2);
+        const numberedPassages = sourceKeys
+            .map((key, i) => {
+                const s = sources[key];
+                const communityLabel = s._community_id || "unknown";
+                const quote = (s._quote || "").trim() || "(no quote text)";
+                return `${i}. [community_id: ${communityLabel}] ${quote}`;
+            })
+            .join("\n");
 
-        const humanMsg =
-            `User Question: ${userQuery}\n\n` +
-            `Expanded Query: ${expandedQuery}\n\n` +
-            `Sources:\n${sourcesJson}`;
+        const humanMsg = `User Question: ${userQuery}\n\nPassages:\n${numberedPassages}`;
 
         const messages = [
-            new SystemMessage({ content: SOURCE_FILTER_SYSTEM_PROMPT }),
+            new SystemMessage({ content: SOURCE_SELECTION_SYSTEM_PROMPT }),
             new HumanMessage({ content: humanMsg }),
         ];
 
         const llm = await this.getLLM();
         const response = await llm.invoke(messages);
-        return this.parseFilterResponse(response.content as string);
+        const parsed = this.parseJsonResponse(response.content as string);
+
+        const numbers: any[] = parsed?.relevant_passage_numbers || [];
+        return numbers
+            .filter((n) => typeof n === "number" && Number.isInteger(n) && n >= 0 && n < sourceKeys.length)
+            .map((n) => sourceKeys[n]);
     }
 
-    private parseFilterResponse(text: string): any {
+    // ------------------------------------------------------------------
+    // Step 7 – Stage B: Entity/Predicate Filtering (grouped per community, scoped to selected sources)
+    // ------------------------------------------------------------------
+
+    /**
+     * Ask the LLM which entity/predicate indices matter, within sources
+     * that Stage A already selected as relevant — grouped by community_id
+     * so the model judges each community's items together instead of one
+     * flat undifferentiated list.
+     */
+    private async filterEntitiesPredicates(
+        userQuery: string,
+        selectedSources: Record<string, SourceEntry>
+    ): Promise<any> {
+        // Group source keys by community_id, preserving first-seen order
+        // so the prompt's group ordering is stable run to run.
+        const groups: Record<string, string[]> = {};
+        for (const [key, val] of Object.entries(selectedSources)) {
+            const cid = val._community_id || "unknown";
+            if (!groups[cid]) groups[cid] = [];
+            groups[cid].push(key);
+        }
+
+        const groupedPayload: Record<string, Record<string, any>> = {};
+        for (const [cid, keys] of Object.entries(groups)) {
+            groupedPayload[cid] = {};
+            for (const key of keys) {
+                groupedPayload[cid][key] = {
+                    entities: selectedSources[key].entities,
+                    predicates: selectedSources[key].predicates,
+                };
+            }
+        }
+
+        const sourcesJson = JSON.stringify(groupedPayload, null, 2);
+
+        const humanMsg =
+            `User Question: ${userQuery}\n\n` +
+            `Sources (already pre-selected as relevant), grouped by community_id:\n` +
+            `${sourcesJson}`;
+
+        const messages = [
+            new SystemMessage({ content: ENTITY_PREDICATE_FILTER_SYSTEM_PROMPT }),
+            new HumanMessage({ content: humanMsg }),
+        ];
+
+        const llm = await this.getLLM();
+        const response = await llm.invoke(messages);
+        const parsed = this.parseJsonResponse(response.content as string);
+
+        // The model echoes back source keys directly under "sources" (not
+        // nested under community_id) — the community grouping is
+        // presentation structure for the prompt, not a change to the
+        // response schema, so flatten if the model nested its response by
+        // community anyway.
+        const rawSources: Record<string, any> = parsed?.sources || {};
+        const flattened: Record<string, any> = {};
+        for (const [key, val] of Object.entries(rawSources)) {
+            if (key in selectedSources) {
+                flattened[key] = val;
+            } else if (
+                val && typeof val === "object" &&
+                Object.values(val).every((v) => v && typeof v === "object")
+            ) {
+                // Model nested by community_id despite instructions — unwrap
+                // one level.
+                for (const [innerKey, innerVal] of Object.entries(val as Record<string, any>)) {
+                    if (innerKey in selectedSources) {
+                        flattened[innerKey] = innerVal;
+                    }
+                }
+            }
+        }
+
+        // Stage B's schema has no "relevant" boolean per source — every
+        // source given to it already passed Stage A. restructureByIndices
+        // expects that shape (carrying a "relevant" flag historically), so
+        // backfill relevant=true for every source key present in the
+        // response, keeping that method's interface stable without
+        // re-deciding relevance here.
+        for (const sourceData of Object.values(flattened)) {
+            (sourceData as any).relevant = true;
+        }
+
+        return { sources: flattened };
+    }
+
+    /**
+     * Extract a JSON object from LLM output — shared by both stages.
+     */
+    private parseJsonResponse(text: string): any {
         // Try code fence first
-        let match = text.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
-        if (match) {
-            return JSON.parse(match[1]);
+        const fenceMatch = text.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
+        if (fenceMatch) {
+            return JSON.parse(fenceMatch[1]);
         }
 
         // Bare JSON
@@ -271,28 +682,41 @@ export class PreProcessor {
             }
         }
 
-        throw new Error("Could not parse filter response as JSON");
+        throw new Error("Could not parse LLM response as JSON");
     }
 
     // ------------------------------------------------------------------
-    // Step 6 – Restructure by indices
+    // Step 7 (cont.) – Restructure by indices
     // ------------------------------------------------------------------
 
+    /**
+     * Apply filter indices to extract actual entity/predicate names.
+     *
+     * chunkIds/chunkDetails cover every source the LLM marked relevant —
+     * not just ones with surviving entity/predicate indices — since a
+     * source can be topically relevant via its raw text even if no
+     * individual entity/predicate index was selected.
+     *
+     * rawEntitiesByCommunity / rawPredicatesByCommunity group the SAME raw
+     * names that feed the entity/predicate sets, but keyed by which
+     * source's community_id they came from — an entity appearing in
+     * multiple communities' evidence appears in each group. This is what
+     * lets the orchestrator build per-community specs for comparison
+     * queries instead of one combined query that lets one community's
+     * denser results crowd out another's.
+     */
     private restructureByIndices(
         sources: Record<string, SourceEntry>,
         filterResult: any,
-    ): { entities: string[]; predicates: string[]; communities: string[]; evidenceIds: string[] } {
+        communityIds: string[]
+    ): RestructureResult {
         const entitySet = new Set<string>();
         const predicateSet = new Set<string>();
         const survivingCommunities = new Set<string>();
-        const evidenceIdSet = new Set<string>();
-
-        // Collect all community IDs across sources for the fallback case.
-        const allCommunityIds = Array.from(new Set(
-            Object.values(sources)
-                .map(s => s._community_id)
-                .filter((c): c is string => c !== null)
-        ));
+        const chunkIds: string[] = [];
+        const chunkDetails: Record<string, ChunkDetail> = {};
+        const rawEntitiesByCommunity: Record<string, Set<string>> = {};
+        const rawPredicatesByCommunity: Record<string, Set<string>> = {};
 
         const filterSources = filterResult?.sources || {};
 
@@ -302,153 +726,533 @@ export class PreProcessor {
 
             const rawEntities = sourceData._raw_entities;
             const rawPredicates = sourceData._raw_predicates;
-
-            for (const idx of (f.entity_indices || [])) {
-                if (idx >= 0 && idx < rawEntities.length) {
-                    entitySet.add(rawEntities[idx]);
-                }
-            }
-
-            for (const idx of (f.predicate_indices || [])) {
-                if (idx >= 0 && idx < rawPredicates.length) {
-                    predicateSet.add(rawPredicates[idx]);
-                }
-            }
-
-            // FIX 5: read community_id stored directly on the source —
-            // the old positional communityIds[srcIdx] was unrelated to
-            // source_N because communityIds is a deduplicated list.
             const cid = sourceData._community_id;
+
+            for (const idx of f.entity_indices || []) {
+                if (idx >= 0 && idx < rawEntities.length) {
+                    const name = rawEntities[idx];
+                    entitySet.add(name);
+                    if (cid) {
+                        if (!rawEntitiesByCommunity[cid]) rawEntitiesByCommunity[cid] = new Set();
+                        rawEntitiesByCommunity[cid].add(name);
+                    }
+                }
+            }
+
+            for (const idx of f.predicate_indices || []) {
+                if (idx >= 0 && idx < rawPredicates.length) {
+                    const name = rawPredicates[idx];
+                    predicateSet.add(name);
+                    if (cid) {
+                        if (!rawPredicatesByCommunity[cid]) rawPredicatesByCommunity[cid] = new Set();
+                        rawPredicatesByCommunity[cid].add(name);
+                    }
+                }
+            }
+
+            // FIX 5: read community_id stored directly on the source dict —
+            // never use positional indexing into the deduplicated
+            // communityIds list, which is unrelated to source_N.
             if (cid) survivingCommunities.add(cid);
 
-            // A source that survived filtering => its evidence hit is "filtered
-            // evidence". Surface its Qdrant point id for persistence.
-            if (sourceData._evidence_id) evidenceIdSet.add(sourceData._evidence_id);
+            // Carry chunk_id through for every source marked relevant,
+            // regardless of whether specific entity/predicate indices were
+            // also selected from it.
+            const chunkId = sourceData._chunk_id;
+            if (chunkId && !(chunkId in chunkDetails)) {
+                chunkIds.push(chunkId);
+                chunkDetails[chunkId] = {
+                    score: sourceData._score,
+                    community_id: cid,
+                    // The evidence_quote/evidence_quote_en text this
+                    // chunk_id came from — the only real query-relevant
+                    // TEXT available before the S3 fetch happens, used by
+                    // capChunksPerCommunity for token-overlap scoring.
+                    quote: sourceData._quote || "",
+                };
+            }
         }
 
-        // Fallback: keep all communities if none survived filtering
-        if (survivingCommunities.size === 0 && allCommunityIds.length > 0) {
-            allCommunityIds.forEach(c => survivingCommunities.add(c));
+        // If no source matched, keep all communities as fallback
+        let finalCommunities = Array.from(survivingCommunities).sort();
+        if (finalCommunities.length === 0 && communityIds.length > 0) {
+            finalCommunities = [...communityIds].sort();
         }
+
+        const sortedSetRecord = (rec: Record<string, Set<string>>): Record<string, string[]> => {
+            const out: Record<string, string[]> = {};
+            for (const [cid, names] of Object.entries(rec)) out[cid] = Array.from(names).sort();
+            return out;
+        };
 
         return {
             entities: Array.from(entitySet).sort(),
             predicates: Array.from(predicateSet).sort(),
-            communities: Array.from(survivingCommunities).sort(),
-            evidenceIds: Array.from(evidenceIdSet).sort(),
+            communities: finalCommunities,
+            chunkIds,
+            chunkDetails,
+            rawEntitiesByCommunity: sortedSetRecord(rawEntitiesByCommunity),
+            rawPredicatesByCommunity: sortedSetRecord(rawPredicatesByCommunity),
         };
     }
 
+    /**
+     * Inclusive fallback: use every entity, predicate, and chunk from
+     * evidence.
+     */
     private allFromSources(
         sources: Record<string, SourceEntry>,
         communityIds: string[]
-    ): { entities: string[]; predicates: string[]; communities: string[]; evidenceIds: string[] } {
+    ): RestructureResult {
         const entitySet = new Set<string>();
         const predicateSet = new Set<string>();
-        const evidenceIdSet = new Set<string>();
+        const chunkIds: string[] = [];
+        const chunkDetails: Record<string, ChunkDetail> = {};
+        const rawEntitiesByCommunity: Record<string, Set<string>> = {};
+        const rawPredicatesByCommunity: Record<string, Set<string>> = {};
+
         for (const val of Object.values(sources)) {
-            val._raw_entities.forEach(e => entitySet.add(e));
-            val._raw_predicates.forEach(p => predicateSet.add(p));
-            if (val._evidence_id) evidenceIdSet.add(val._evidence_id);
+            val._raw_entities.forEach((e) => entitySet.add(e));
+            val._raw_predicates.forEach((p) => predicateSet.add(p));
+            const cid = val._community_id;
+            if (cid) {
+                if (!rawEntitiesByCommunity[cid]) rawEntitiesByCommunity[cid] = new Set();
+                if (!rawPredicatesByCommunity[cid]) rawPredicatesByCommunity[cid] = new Set();
+                val._raw_entities.forEach((e) => rawEntitiesByCommunity[cid].add(e));
+                val._raw_predicates.forEach((p) => rawPredicatesByCommunity[cid].add(p));
+            }
+            const chunkId = val._chunk_id;
+            if (chunkId && !(chunkId in chunkDetails)) {
+                chunkIds.push(chunkId);
+                chunkDetails[chunkId] = { score: val._score, community_id: cid, quote: val._quote || "" };
+            }
         }
+
+        const sortedSetRecord = (rec: Record<string, Set<string>>): Record<string, string[]> => {
+            const out: Record<string, string[]> = {};
+            for (const [cid, names] of Object.entries(rec)) out[cid] = Array.from(names).sort();
+            return out;
+        };
+
         return {
             entities: Array.from(entitySet).sort(),
             predicates: Array.from(predicateSet).sort(),
             communities: communityIds,
-            evidenceIds: Array.from(evidenceIdSet).sort(),
+            chunkIds,
+            chunkDetails,
+            rawEntitiesByCommunity: sortedSetRecord(rawEntitiesByCommunity),
+            rawPredicatesByCommunity: sortedSetRecord(rawPredicatesByCommunity),
         };
     }
 
     // ------------------------------------------------------------------
-    // Steps 7-8 – Canonical ID Lookup
+    // Steps 8-9 – Canonical ID Lookup
     // ------------------------------------------------------------------
 
+    /**
+     * Resolve entity names to canonical IDs via Qdrant — two distinct
+     * calls.
+     *
+     * Call 1 (name search): embed each filtered raw entity name and
+     * vector-search entity_registry. Each hit's payload carries a
+     * canonical_id — this is "raw name X is linked to canonical_id Y."
+     *
+     * Call 2 (canonical fetch): take the canonical_ids produced by call 1
+     * and fetch those exact canonical entity records directly, by
+     * canonical_id payload filter — no embedding, no similarity score.
+     * This is what actually establishes the canonical entity's own name
+     * as the graph/Neo4j side knows it, rather than trusting call 1's
+     * incidental "name" field.
+     *
+     * Preserves the raw->canonical linkage explicitly as raw_names: the
+     * evidence_registry collection stores raw extracted entity names
+     * (pre-canonicalization), never canonical_ids, on its entities[]
+     * array.
+     */
     private async lookupEntities(
         entityNames: string[]
-    ): Promise<{ ids: string[]; details: Record<string, any> }> {
+    ): Promise<{ ids: string[]; details: Record<string, CanonicalDetail> }> {
         if (!entityNames.length) return { ids: [], details: {} };
 
         const manager = this.getQdrantManager();
-        const results = await manager.getCanonicalEntities(entityNames, 1, 0.7);
+
+        // Call 1 — name search, raw name -> canonical_id
+        const searchResults = await manager.getCanonicalEntities(entityNames, 1, 0.7);
+
+        const rawNamesByCid: Record<string, string[]> = {};
+        const bestScoreByCid: Record<string, number> = {};
+        for (const r of searchResults) {
+            const cid = r.canonical_id || "";
+            const rawName = r.query || "";
+            if (!cid) continue;
+            if (!rawNamesByCid[cid]) rawNamesByCid[cid] = [];
+            if (rawName && !rawNamesByCid[cid].includes(rawName)) {
+                // Multiple raw surface forms can resolve to the same
+                // canonical entity. Keep all of them.
+                rawNamesByCid[cid].push(rawName);
+            }
+            const score = r.score || 0;
+            if (score > (bestScoreByCid[cid] ?? -1)) bestScoreByCid[cid] = score;
+        }
+
+        const canonicalIds = Object.keys(rawNamesByCid);
+        if (!canonicalIds.length) return { ids: [], details: {} };
+
+        // Call 2 — fetch the canonical entity records themselves, by ID,
+        // using exactly the canonical_ids call 1 surfaced.
+        const canonicalRecords = await manager.getEntitiesByCanonicalIds(canonicalIds);
+        const canonicalNameByCid: Record<string, string> = {};
+        const canonicalNameEnByCid: Record<string, string> = {};
+        for (const rec of canonicalRecords) {
+            if (rec.canonical_id) {
+                canonicalNameByCid[rec.canonical_id] = rec.name || "";
+                canonicalNameEnByCid[rec.canonical_id] = rec.name_en || "";
+            }
+        }
 
         const ids: string[] = [];
-        const details: Record<string, any> = {};
-
-        for (const r of results) {
-            const cid = r.canonical_id || "";
-            if (cid && !(cid in details)) {
-                ids.push(cid);
-                details[cid] = {
-                    name: r.name || "",
-                    score: r.score || 0,
-                    query: r.query || "",
-                };
-            }
+        const details: Record<string, CanonicalDetail> = {};
+        for (const cid of canonicalIds) {
+            ids.push(cid);
+            details[cid] = {
+                // Prefer call 2's own record; fall back to "" if call 2
+                // found nothing (e.g. transient fetch failure) so we never
+                // silently drop a canonical_id that call 1 already
+                // confirmed exists.
+                name: canonicalNameByCid[cid] ?? "",
+                name_en: canonicalNameEnByCid[cid] ?? "",
+                score: bestScoreByCid[cid] ?? 0,
+                raw_names: rawNamesByCid[cid],
+            };
         }
 
         return { ids, details };
     }
 
+    /**
+     * Resolve predicate names to canonical IDs via Qdrant — same two-call
+     * linkage as lookupEntities. See that method's docstring.
+     */
     private async lookupPredicates(
         predicateNames: string[]
-    ): Promise<{ ids: string[]; details: Record<string, any> }> {
+    ): Promise<{ ids: string[]; details: Record<string, CanonicalDetail> }> {
         if (!predicateNames.length) return { ids: [], details: {} };
 
         const manager = this.getQdrantManager();
-        const results = await manager.getCanonicalPredicates(predicateNames, 1, 0.7);
+
+        const searchResults = await manager.getCanonicalPredicates(predicateNames, 1, 0.7);
+
+        const rawNamesByCid: Record<string, string[]> = {};
+        const bestScoreByCid: Record<string, number> = {};
+        for (const r of searchResults) {
+            const cid = r.canonical_id || "";
+            const rawName = r.query || "";
+            if (!cid) continue;
+            if (!rawNamesByCid[cid]) rawNamesByCid[cid] = [];
+            if (rawName && !rawNamesByCid[cid].includes(rawName)) {
+                rawNamesByCid[cid].push(rawName);
+            }
+            const score = r.score || 0;
+            if (score > (bestScoreByCid[cid] ?? -1)) bestScoreByCid[cid] = score;
+        }
+
+        const canonicalIds = Object.keys(rawNamesByCid);
+        if (!canonicalIds.length) return { ids: [], details: {} };
+
+        const canonicalRecords = await manager.getPredicatesByCanonicalIds(canonicalIds);
+        const canonicalNameByCid: Record<string, string> = {};
+        const canonicalNameEnByCid: Record<string, string> = {};
+        for (const rec of canonicalRecords) {
+            if (rec.canonical_id) {
+                canonicalNameByCid[rec.canonical_id] = rec.name || "";
+                canonicalNameEnByCid[rec.canonical_id] = rec.name_en || "";
+            }
+        }
 
         const ids: string[] = [];
-        const details: Record<string, any> = {};
-
-        for (const r of results) {
-            const cid = r.canonical_id || "";
-            if (cid && !(cid in details)) {
-                ids.push(cid);
-                details[cid] = {
-                    name: r.name || "",
-                    score: r.score || 0,
-                    query: r.query || "",
-                };
-            }
+        const details: Record<string, CanonicalDetail> = {};
+        for (const cid of canonicalIds) {
+            ids.push(cid);
+            details[cid] = {
+                name: canonicalNameByCid[cid] ?? "",
+                name_en: canonicalNameEnByCid[cid] ?? "",
+                score: bestScoreByCid[cid] ?? 0,
+                raw_names: rawNamesByCid[cid],
+            };
         }
 
         return { ids, details };
     }
 
     // ------------------------------------------------------------------
-    // Step 9 – Build Output
+    // Step 9.5 – Per-Community Canonical Grouping (for comparison queries)
     // ------------------------------------------------------------------
 
-    private buildOutput(
+    /**
+     * Map each community's raw names to canonical_ids, for the
+     * orchestrator's per-community spec building.
+     *
+     * No new Qdrant calls — this is a local lookup against `details`
+     * (entityDetails/predicateDetails), which already maps canonical_id ->
+     * {raw_names: [...]} from lookupEntities/lookupPredicates. Inverting
+     * that mapping (raw_name -> canonical_id) once, then looking up each
+     * community's raw names against it, is all that's needed.
+     *
+     * A canonical_id whose raw_names span multiple communities will
+     * appear in each of those communities' lists — this is correct, not a
+     * bug: an entity can genuinely be evidenced in more than one village's
+     * source text.
+     */
+    private static groupCanonicalIdsByCommunity(
+        rawNamesByCommunity: Record<string, string[]>,
+        details: Record<string, CanonicalDetail>
+    ): Record<string, string[]> {
+        if (!Object.keys(rawNamesByCommunity).length || !Object.keys(details).length) return {};
+
+        const canonicalIdByRawName: Record<string, string> = {};
+        for (const [canonicalId, info] of Object.entries(details)) {
+            for (const rawName of info.raw_names || []) {
+                canonicalIdByRawName[rawName] = canonicalId;
+            }
+        }
+
+        const result: Record<string, string[]> = {};
+        for (const [cid, rawNames] of Object.entries(rawNamesByCommunity)) {
+            const canonicalIds = new Set<string>();
+            for (const rawName of rawNames) {
+                if (rawName in canonicalIdByRawName) canonicalIds.add(canonicalIdByRawName[rawName]);
+            }
+            if (canonicalIds.size > 0) result[cid] = Array.from(canonicalIds).sort();
+        }
+
+        return result;
+    }
+
+    // ------------------------------------------------------------------
+    // Step 9 – S3 Chunk Text Fetch
+    // ------------------------------------------------------------------
+
+    /**
+     * Keep only the top-N most relevant chunk_ids per community, BEFORE
+     * the S3 fetch — avoids wasted S3 calls for chunks that would get cut
+     * later anyway, and keeps the aggregator's "relevant content" section
+     * bounded regardless of how many communities a query spans.
+     *
+     * Scoring mirrors aggregator's scoring approach: token overlap between
+     * the user query and the chunk's evidence_quote text (carried into
+     * chunkDetails.quote), combined with the chunk's existing embedding
+     * similarity score from evidence search.
+     */
+    private capChunksPerCommunity(
+        chunkIds: string[],
+        chunkDetails: Record<string, ChunkDetail>,
         userQuery: string,
-        expandedQuery: string,
-        entityIds: string[],
-        entityDetails: Record<string, any>,
-        predicateIds: string[],
-        predicateDetails: Record<string, any>,
-        communityIds: string[],
-        evidenceIds: string[]
-    ): PreProcessorOutput {
+        maxChunksPerCommunity: number = 5
+    ): string[] {
+        if (!chunkIds.length) return [];
+
+        const queryTokens = chunkCapTokenize(userQuery);
+
+        const combinedScore = (cid: string): number => {
+            const info = chunkDetails[cid];
+            const embeddingScore = info?.score ?? 0;
+            let overlap = 0;
+            if (queryTokens.size > 0) {
+                const quoteTokens = chunkCapTokenize(info?.quote || "");
+                if (quoteTokens.size > 0) {
+                    let intersectionCount = 0;
+                    for (const t of queryTokens) if (quoteTokens.has(t)) intersectionCount++;
+                    overlap = intersectionCount / Math.max(queryTokens.size, 1);
+                }
+            }
+            return embeddingScore + overlap;
+        };
+
+        const byCommunity: Record<string, string[]> = {};
+        for (const cid of chunkIds) {
+            const communityId = chunkDetails[cid]?.community_id || "unknown";
+            if (!byCommunity[communityId]) byCommunity[communityId] = [];
+            byCommunity[communityId].push(cid);
+        }
+
+        const capped: string[] = [];
+        for (const [_communityId, idsInCommunity] of Object.entries(byCommunity)) {
+            const ranked = [...idsInCommunity].sort((a, b) => combinedScore(b) - combinedScore(a));
+            const kept = ranked.slice(0, maxChunksPerCommunity);
+            capped.push(...kept);
+        }
+
+        return capped;
+    }
+
+    /**
+     * Fetch original source chunk text from S3 for every filtered chunk.
+     *
+     * chunkDetails already carries {score, community_id} per chunk_id —
+     * the community_id there is exactly the S3 key prefix, and chunk_id is
+     * the same integer the evidence_registry payload stores in its
+     * chunk_id field. No ID translation is needed — this just builds
+     * (community_id, chunk_id) refs and calls chunk-tools.fetchS3Chunks
+     * directly, no LLM involved.
+     *
+     * Chunks missing a community_id (e.g. a fallback path that produced
+     * chunk_ids without details) are skipped rather than guessed at.
+     *
+     * NOTE on credentials: unlike preprocessor.py's equivalent (which
+     * checks `"error" in fetched[0] and "community_id" not in fetched[0]`
+     * for a top-level batch failure when boto3/explicit AWS keys are
+     * missing), this TS version uses the Lambda execution role — there is
+     * no synchronous "are credentials present" check possible before the
+     * first actual S3 request, so a credentials/permissions problem
+     * surfaces as a PER-REF error from chunk-tools.fetchS3Chunks instead
+     * of a single upfront batch failure. That per-ref error already has
+     * community_id/chunk_id set (see FetchedChunk), so the Python
+     * top-level-failure branch has no TS equivalent to port — it would
+     * never fire here, by construction of the credential model.
+     */
+    private async fetchS3ChunkTexts(
+        chunkIds: string[],
+        chunkDetails: Record<string, ChunkDetail>
+    ): Promise<Record<string, ChunkTextEntry>> {
+        if (!chunkIds.length) return {};
+
+        const refs: ChunkRef[] = [];
+        const skipped: string[] = [];
+        for (const cid of chunkIds) {
+            const communityId = chunkDetails[cid]?.community_id;
+            if (!communityId) {
+                skipped.push(cid);
+                continue;
+            }
+            const intChunkId = Number(cid);
+            if (!Number.isInteger(intChunkId)) {
+                skipped.push(cid);
+                continue;
+            }
+            refs.push({ community_id: communityId, chunk_id: intChunkId });
+        }
+
+        if (skipped.length) {
+            console.log(
+                `  ⚠️  Skipping S3 fetch for ${skipped.length} chunk(s) without ` +
+                `a resolvable community_id/integer chunk_id`
+            );
+        }
+
+        if (!refs.length) return {};
+
+        let fetched: any[];
+        try {
+            fetched = await fetchS3Chunks(refs);
+        } catch (e) {
+            console.log(`  ⚠️  S3 chunk fetch failed entirely (${e})`);
+            return {};
+        }
+
+        // fetchS3Chunks deduplicates internally by (community_id, chunk_id),
+        // so its output list can be shorter than `refs` — match by key
+        // rather than position to stay correct regardless of dedup.
+        const byRef: Record<string, any> = {};
+        for (const r of fetched) {
+            if ("community_id" in r) byRef[`${r.community_id}::${r.chunk_id}`] = r;
+        }
+
+        const texts: Record<string, ChunkTextEntry> = {};
+        for (const ref of refs) {
+            const key = `${ref.community_id}::${ref.chunk_id}`;
+            const result = byRef[key];
+            if (!result) continue;
+            const originalId = String(ref.chunk_id);
+            texts[originalId] = {
+                community_id: result.community_id ?? null,
+                text: result.text || "",
+                s3_key: result.s3_key,
+                error: result.error,
+            };
+        }
+
+        return texts;
+    }
+
+    // ------------------------------------------------------------------
+    // Step 10 – Build Output
+    // ------------------------------------------------------------------
+
+    /**
+     * Assemble final output with query type classification.
+     *
+     * raw_entity_names / raw_predicate_names are the union of:
+     *   (a) every raw surface form that resolved to a canonical_id, and
+     *   (b) every raw name that survived LLM filtering even if it never
+     *       resolved to a canonical_id (e.g. scored below the 0.7
+     *       similarity threshold).
+     *
+     * entityIds/entityDetails together ARE the raw->canonical linkage:
+     * each canonical_id's detail dict carries raw_names — every raw
+     * surface form from evidence_registry that resolved to it. This is
+     * what the aggregator needs for its "raw name -> (linked) -> canonical
+     * names" section.
+     *
+     * entitiesByCommunity / predicatesByCommunity are what let the
+     * orchestrator build PER-COMMUNITY worker_specs for comparison
+     * queries instead of one combined query whose shared LIMIT lets one
+     * community's denser results crowd out another's.
+     */
+    private buildOutput(params: {
+        userQuery: string;
+        expandedQuery: string;
+        entityIds: string[];
+        entityDetails: Record<string, CanonicalDetail>;
+        predicateIds: string[];
+        predicateDetails: Record<string, CanonicalDetail>;
+        communityIds: string[];
+        communityLabels?: Record<string, string>;
+        chunkIds?: string[];
+        chunkDetails?: Record<string, ChunkDetail>;
+        chunkTexts?: Record<string, ChunkTextEntry>;
+        entitiesByCommunity?: Record<string, string[]>;
+        predicatesByCommunity?: Record<string, string[]>;
+        allFilteredRawEntities?: string[];
+        allFilteredRawPredicates?: string[];
+    }): PreProcessorOutput {
         const { queryType, needsPathing, needsCommunity } = this.classifyQuery(
-            userQuery,
-            entityIds,
-            communityIds
+            params.userQuery,
+            params.entityIds,
+            params.communityIds
         );
 
+        const rawEntityNameSet = new Set<string>(params.allFilteredRawEntities || []);
+        for (const d of Object.values(params.entityDetails || {})) {
+            for (const name of d.raw_names || []) rawEntityNameSet.add(name);
+        }
+
+        const rawPredicateNameSet = new Set<string>(params.allFilteredRawPredicates || []);
+        for (const d of Object.values(params.predicateDetails || {})) {
+            for (const name of d.raw_names || []) rawPredicateNameSet.add(name);
+        }
+
         return {
-            expanded_query: expandedQuery,
-            entity_ids: entityIds,
-            predicate_ids: predicateIds,
-            community_ids: communityIds,
-            entity_details: entityDetails,
-            predicate_details: predicateDetails,
-            evidence_ids: evidenceIds,
+            expanded_query: params.expandedQuery,
+            entity_ids: params.entityIds,
+            predicate_ids: params.predicateIds,
+            community_ids: params.communityIds,
+            community_labels: params.communityLabels || {},
+            entity_details: params.entityDetails,
+            predicate_details: params.predicateDetails,
+            entities_by_community: params.entitiesByCommunity || {},
+            predicates_by_community: params.predicatesByCommunity || {},
+            raw_entity_names: Array.from(rawEntityNameSet).sort(),
+            raw_predicate_names: Array.from(rawPredicateNameSet).sort(),
+            chunk_ids: params.chunkIds || [],
+            chunk_details: params.chunkDetails || {},
+            chunk_texts: params.chunkTexts || {},
             query_type: queryType,
             needs_pathing: needsPathing,
             needs_community: needsCommunity,
         };
     }
 
+    /** Classify query type using heuristics (no LLM call). */
     private classifyQuery(
         userQuery: string,
         entityIds: string[],
@@ -476,29 +1280,22 @@ export class PreProcessor {
     // Helpers
     // ------------------------------------------------------------------
 
-    private async getLLM() {
-        if (!this.llm) {
-            this.llm = await getReasoningLLM(this.llmProvider, this.llmModel, 0.1);
-        }
-        return this.llm;
-    }
-
-    private getQdrantManager() {
-        if (!this.qdrantManager) {
-            this.qdrantManager = getManager();
-        }
-        return this.qdrantManager;
-    }
-
     private emptyResult(expandedQuery: string = ""): PreProcessorOutput {
         return {
             expanded_query: expandedQuery,
             entity_ids: [],
             predicate_ids: [],
             community_ids: [],
+            community_labels: {},
             entity_details: {},
             predicate_details: {},
-            evidence_ids: [],
+            entities_by_community: {},
+            predicates_by_community: {},
+            raw_entity_names: [],
+            raw_predicate_names: [],
+            chunk_ids: [],
+            chunk_details: {},
+            chunk_texts: {},
             query_type: "general",
             needs_pathing: false,
             needs_community: false,

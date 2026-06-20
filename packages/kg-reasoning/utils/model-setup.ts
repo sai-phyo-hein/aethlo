@@ -22,11 +22,9 @@ export function resetInvocationCache(): void {
 
 export async function fetchSecret(secretName: string): Promise<string> {
     if (_invocationSecrets[secretName]) {
-        console.log(`[Secrets Manager] Using invocation-cached secret: ${secretName}`);
         return _invocationSecrets[secretName];
     }
 
-    console.log(`[Secrets Manager] Fetching secret: /amplify/secrets/${secretName}`);
     const command = new GetSecretValueCommand({ SecretId: `/amplify/secrets/${secretName}` });
 
     try {
@@ -37,7 +35,6 @@ export async function fetchSecret(secretName: string): Promise<string> {
             throw new Error(`Secret ${secretName} has no string value`);
         }
 
-        console.log(`[Secrets Manager] ✓ Secret retrieved successfully: ${secretName}`);
         _invocationSecrets[secretName] = response.SecretString;
         return response.SecretString;
     } catch (error) {
@@ -99,13 +96,6 @@ export async function getReasoningLLM(llmProvider: string, llmModel: string, tem
 
     // Add callbacks to log requests/responses for debugging
     llm.callbacks = [{
-        handleLLMStart: async (_llm, prompts) => {
-            console.log("[LLM Request] Prompt count:", prompts.length);
-        },
-        handleLLMEnd: async (output) => {
-            console.log("[LLM Response] ✓ Request completed successfully");
-            console.log("[LLM Response] Generations:", output.generations.length);
-        },
         handleLLMError: async (error) => {
             console.error("[LLM Error] Request failed:", error.message);
             console.error("[LLM Error] Status:", (error as any).status);

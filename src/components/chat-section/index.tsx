@@ -3,7 +3,8 @@ import { useTranslation } from "react-i18next";
 import { ChatMessage } from "./chat-message";
 import { ChatInput } from "./chat-input";
 import { useChatStore, type Message } from "@/store/useChatStore";
-import { callLambdaChatHandler, ChatTurn } from "@/services/lambda-chat";
+import { callLambdaChatHandler } from "@/services/lambda-chat";
+import { EvidenceDialog } from "@/components/evidence-section";
 
 // Message/ThinkingStep now live in the store (it owns the message list). Re-
 // exported here so chat-message.tsx's `import { Message, ThinkingStep } from
@@ -14,29 +15,6 @@ export type { Message, ThinkingStep } from "@/store/useChatStore";
 // metadata stripped, each message truncated. This bounds token cost while
 // preserving enough context for the backend to resolve cross-turn references
 // like "it", "that", or "the above".
-const COMPACT_HISTORY_WINDOW = 6;
-const COMPACT_MESSAGE_CHARS = 800;
-
-function buildCompactHistory(
-  messages: Message[],
-  processingPlaceholder: string
-): ChatTurn[] {
-  return messages
-    .filter(
-      (m) =>
-        m.id !== "1" && // seeded greeting, never real content
-        !!m.content &&
-        m.content !== processingPlaceholder // skip a stalled "Processing..." bubble
-    )
-    .slice(-COMPACT_HISTORY_WINDOW)
-    .map((m) => ({
-      role: m.role,
-      content:
-        m.content.length > COMPACT_MESSAGE_CHARS
-          ? `${m.content.slice(0, COMPACT_MESSAGE_CHARS).trimEnd()}…`
-          : m.content,
-    }));
-}
 
 export const ChatInterface = () => {
   const { t, i18n } = useTranslation();
@@ -96,7 +74,6 @@ export const ChatInterface = () => {
           // Prior turns (compact) — current message goes in `message` above.
           // `messages` here is the state before this turn is appended, which
           // is exactly the prior conversation we want.
-          history: buildCompactHistory(messages, t("chat.processing")),
           requestId: assistantMessageId,
           chatSessionId: currentSessionId,
         },
@@ -182,6 +159,11 @@ export const ChatInterface = () => {
                 case "response":
                   return {
                     ...msg,
+                    // Adopt the backend's chatTime as this message's stable id
+                    // (it's the DynamoDB range key + S3 key for this turn — the
+                    // backend echoes it on the response chunk). Falls back to the
+                    // placeholder id if an older backend omits it.
+                    id: chunk.chatTime ?? msg.id,
                     content: chunk.data?.answer || chunk.data?.message || msg.content,
                     thinkingSteps: (msg.thinkingSteps || []).map(s => ({ ...s, status: "complete" })),
                   };
@@ -245,6 +227,9 @@ export const ChatInterface = () => {
           <ChatInput onSend={handleSendMessage} disabled={chatProcessing} />
         </div>
       </div>
+
+      {/* Evidence dialog — fixed overlay; renders null when closed. */}
+      <EvidenceDialog />
     </div>
   );
 };

@@ -1,9 +1,11 @@
 import { Context } from "aws-lambda";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { randomUUID } from "node:crypto";
+import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { runMultiAgentWorkflow } from "./workflows/multi-agent-workflow";
-import { resetInvocationCache } from "./utils/model-setup";
+import { resetInvocationCache, getReasoningLLM } from "./utils/model-setup";
+import type { ChatTurn, PreviousTurnContext } from "./workflows/state";
 
 
 interface CallerEvent {
@@ -41,10 +43,239 @@ async function persistChatTurn(item: Record<string, unknown>): Promise<void> {
     }
     try {
         await ddbDocClient.send(new PutCommand({ TableName: tableName, Item: item }));
-        console.log(`[ChatStore] Persisted chat turn (session ${item.chatSessionId})`);
     } catch (e) {
         console.error("[ChatStore] Failed to persist chat turn:", e);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Chat history: fetched from DynamoDB directly, NOT supplied by the
+// frontend. The frontend only sends chatSessionId; this Lambda is the
+// single source of truth for what "history" means for a session, so a
+// client can't accidentally (or deliberately) inject fabricated prior
+// turns into the context the synthesizer sees.
+//
+// Mechanics: fetch the last FETCH_TURN_COUNT (15) real turns (oldest
+// first, matching chat-history.ts's own QueryCommand shape), keep the
+// most recent VERBATIM_TURN_COUNT (5) turns as-is, and condense everything
+// older than that into ONE digest entry (role: "system", isDigest: true —
+// see state.ts's ChatTurn). The digest is cached as a sentinel row in the
+// same DynamoDB table (chatTime = DIGEST_CHAT_TIME) so a long-running
+// session doesn't re-run an LLM summarization call on every single new
+// message — only when the set of turns that should be in the digest has
+// actually changed since the cached digest was built.
+// ---------------------------------------------------------------------------
+
+const FETCH_TURN_COUNT = 15;
+const VERBATIM_TURN_COUNT = 5;
+
+// Must match chat-history.ts's DIGEST_CHAT_TIME exactly — both files
+// recognize/write the same sentinel row, but (per that file's own
+// comment on its own DynamoDB client) handlers are bundled independently
+// in this codebase, so the constant is duplicated rather than imported
+// across handler boundaries.
+const DIGEST_CHAT_TIME = "0000_digest";
+
+interface RawChatRow {
+    chatSessionId: string;
+    chatTime: string;
+    userInput?: string;
+    aiAnswer?: string;
+    aggregatedS3Path?: string;
+    digestText?: string;
+    digestCoversUpToChatTime?: string;
+}
+
+/**
+ * Fetch the last FETCH_TURN_COUNT real turns (oldest-first) plus the
+ * cached digest row (if any) for a session, in one query.
+ */
+async function fetchRecentRows(tableName: string, chatSessionId: string): Promise<RawChatRow[]> {
+    const res = await ddbDocClient.send(
+        new QueryCommand({
+            TableName: tableName,
+            KeyConditionExpression: "chatSessionId = :sid",
+            ExpressionAttributeValues: { ":sid": chatSessionId },
+            ScanIndexForward: false, // newest first, so Limit grabs the most recent rows
+            Limit: FETCH_TURN_COUNT + 1, // +1 to allow for the digest sentinel row also matching
+        })
+    );
+    return (res.Items ?? []) as RawChatRow[];
+}
+
+// Number of recent turns fetched specifically for the classify+expand
+// pre-step's follow-up judgment — separate from FETCH_TURN_COUNT/
+// fetchRecentRows (15 turns + digest cache, used only by the synthesizer
+// later). This is a SMALL, FAST, separate query run at the very start,
+// before the pipeline decides whether to run at all — it must not wait
+// on or share a round trip with the heavier 15-turn fetch, since that one
+// is deliberately NOT awaited until the synthesizer step (see
+// chatHistoryPromise in multi-agent-workflow.ts).
+const CLASSIFY_LOOKBACK_TURN_COUNT = 5;
+
+/**
+ * Fetch the last CLASSIFY_LOOKBACK_TURN_COUNT real turns (newest first) —
+ * just enough for the classify+expand step to judge whether the current
+ * question is a follow-up, including whether the MOST RECENT turn has an
+ * aggregatedS3Path actually available to reuse if it is one.
+ *
+ * Returns an empty array for a brand-new session — the classify step
+ * treats that as "not a follow-up" unconditionally (see
+ * CLASSIFY_AND_EXPAND_SYSTEM_PROMPT's explicit rule).
+ */
+async function fetchClassifyLookback(chatSessionId: string): Promise<RawChatRow[]> {
+    const tableName = process.env.CHAT_TABLE_NAME;
+    if (!tableName) return [];
+
+    try {
+        const res = await ddbDocClient.send(
+            new QueryCommand({
+                TableName: tableName,
+                KeyConditionExpression: "chatSessionId = :sid",
+                ExpressionAttributeValues: { ":sid": chatSessionId },
+                ScanIndexForward: false, // newest first
+                Limit: CLASSIFY_LOOKBACK_TURN_COUNT + 1, // +1 in case the digest row also matches
+            })
+        );
+        return ((res.Items ?? []) as RawChatRow[]).filter((r) => r.chatTime !== DIGEST_CHAT_TIME);
+    } catch (e) {
+        console.error("[ChatHistory] Failed to fetch classify lookback rows:", e);
+        return []; // Non-fatal — classify step will just treat this as no-history / not-a-followup
+    }
+}
+
+/**
+ * Summarize a set of older turns into one compact digest via a single LLM
+ * call. The digest covers BOTH sides of each turn (what was asked, what
+ * was answered) — framed as a neutral condensed record, not as something
+ * either party "said" verbatim, since the synthesizer prompt treats this
+ * as background context rather than a source of facts (see
+ * synthesizer.ts's formatChatHistory and the "If Prior Conversation Is
+ * Included" prompt rule).
+ */
+async function summarizeOlderTurns(
+    turnsToSummarize: { userInput: string; aiAnswer: string }[]
+): Promise<string> {
+    const llmProvider = process.env.REASONING_PROVIDER || "openrouter";
+    const model = process.env.SYNTHESIZER_MODEL || "anthropic/claude-3.5-sonnet";
+    const llm = await getReasoningLLM(llmProvider, model, 0.1);
+
+    const transcript = turnsToSummarize
+        .map((t, i) => `Turn ${i + 1}:\nUser: ${t.userInput}\nAssistant: ${t.aiAnswer}`)
+        .join("\n\n");
+
+    const systemPrompt = `You condense older chat turns into a short, dense digest for use as background context in a later turn of the SAME conversation.
+
+Preserve: topics discussed, specific named entities/places/things mentioned, and what was concluded or answered for each. Do not preserve exact wording — compress aggressively.
+Do not add an introduction or conclusion sentence; output only the condensed content itself, as neutral statements (e.g. "Discussed X; established that Y.") rather than first-person or dialogue form, since this will be read as background context, not as something either party said verbatim.
+Keep it under 150 words regardless of how many turns are given.`;
+
+    const messages = [
+        new SystemMessage({ content: systemPrompt }),
+        new HumanMessage({ content: transcript }),
+    ];
+
+    const response = await llm.invoke(messages);
+    return ((response.content as string) || "").trim();
+}
+
+/**
+ * Build the ChatTurn[] the workflow actually uses: a leading digest entry
+ * (if there were turns old enough to need one) followed by the most
+ * recent VERBATIM_TURN_COUNT turns verbatim.
+ *
+ * Returns an empty array for a brand-new session (no prior rows).
+ */
+async function fetchChatContext(chatSessionId: string): Promise<ChatTurn[]> {
+    const tableName = process.env.CHAT_TABLE_NAME;
+    if (!tableName) {
+        console.warn("[ChatHistory] CHAT_TABLE_NAME not set; proceeding with no history");
+        return [];
+    }
+
+    let rows: RawChatRow[];
+    try {
+        rows = await fetchRecentRows(tableName, chatSessionId);
+    } catch (e) {
+        console.error("[ChatHistory] Failed to fetch chat history:", e);
+        return []; // Non-fatal — a fresh-context answer is better than failing the request
+    }
+
+    if (rows.length === 0) return [];
+
+    // DynamoDB returned newest-first (ScanIndexForward: false) — separate
+    // the digest sentinel row, then sort the real turns back to oldest-first
+    // for natural reading order.
+    const digestRow = rows.find((r) => r.chatTime === DIGEST_CHAT_TIME);
+    const realRows = rows
+        .filter((r) => r.chatTime !== DIGEST_CHAT_TIME)
+        .sort((a, b) => a.chatTime.localeCompare(b.chatTime));
+
+    if (realRows.length <= VERBATIM_TURN_COUNT) {
+        // Nothing old enough to need a digest yet — every real row fits
+        // within the verbatim window.
+        return rowsToVerbatimTurns(realRows);
+    }
+
+    const olderRows = realRows.slice(0, realRows.length - VERBATIM_TURN_COUNT);
+    const recentRows = realRows.slice(realRows.length - VERBATIM_TURN_COUNT);
+
+    // Cache key: the chatTime of the LAST row that should be in the
+    // digest. If the cached digest already covers exactly up to that
+    // chatTime, the set of "older" rows hasn't changed since it was
+    // built — reuse it. Any new turn shifts this boundary forward, so a
+    // stale cache is detected by simple inequality, no version counters
+    // needed.
+    const digestBoundary = olderRows[olderRows.length - 1].chatTime;
+
+    let digestText: string;
+    if (digestRow?.digestText && digestRow.digestCoversUpToChatTime === digestBoundary) {
+        digestText = digestRow.digestText;
+    } else {
+        console.log(`[ChatHistory] Cache miss or stale (covers up to ${digestRow?.digestCoversUpToChatTime ?? "none"}, need ${digestBoundary}) — summarizing ${olderRows.length} older turn(s)`);
+        try {
+            digestText = await summarizeOlderTurns(
+                olderRows.map((r) => ({ userInput: r.userInput || "", aiAnswer: r.aiAnswer || "" }))
+            );
+        } catch (e) {
+            console.error("[ChatHistory] Digest summarization failed, proceeding without older-turn context:", e);
+            digestText = "";
+        }
+
+        if (digestText) {
+            // Cache for next time — best-effort, never blocks the response.
+            try {
+                await ddbDocClient.send(new PutCommand({
+                    TableName: tableName,
+                    Item: {
+                        chatSessionId,
+                        chatTime: DIGEST_CHAT_TIME,
+                        digestText,
+                        digestCoversUpToChatTime: digestBoundary,
+                    },
+                }));
+            } catch (e) {
+                console.error("[ChatHistory] Failed to cache digest (non-fatal):", e);
+            }
+        }
+    }
+
+    const turns: ChatTurn[] = [];
+    if (digestText) {
+        turns.push({ role: "system", content: digestText, isDigest: true });
+    }
+    turns.push(...rowsToVerbatimTurns(recentRows));
+    return turns;
+}
+
+/** Expand {userInput, aiAnswer} rows into [user, assistant] ChatTurn pairs. */
+function rowsToVerbatimTurns(rows: RawChatRow[]): ChatTurn[] {
+    const turns: ChatTurn[] = [];
+    for (const row of rows) {
+        if (row.userInput) turns.push({ role: "user", content: row.userInput });
+        if (row.aiAnswer) turns.push({ role: "assistant", content: row.aiAnswer });
+    }
+    return turns;
 }
 
 // @ts-ignore - awslambda is provided by the AWS runtime
@@ -60,10 +291,44 @@ export const handler = awslambda.streamifyResponse(
 
         const requestId = body?.request_id || undefined;
         const userMessage = body?.message || "Hello";
-        const chatHistory = Array.isArray(body?.history) ? body.history : [];
         // Stable across turns when the client sends it; fallback keeps the
-        // write working for callers that don't.
+        // write working for callers that don't. Resolved BEFORE history
+        // fetch since fetchChatContext needs it as the query key.
         const chatSessionId = body?.chatSessionId || randomUUID();
+        // Generated ONCE here, threaded through state, and reused for BOTH
+        // aggregatorNode's S3 upload key and the final persistChatTurn
+        // write below — see state.ts's chatTime field comment for why
+        // these must be the exact same string, not independently computed
+        // "now" timestamps at two different points in the request.
+        const chatTime = new Date().toISOString();
+
+        // History now comes from DynamoDB, not the frontend — the client
+        // only needs to send chatSessionId. This is a deliberate trust
+        // boundary: a client can no longer inject fabricated prior turns
+        // into what the synthesizer treats as conversation context, since
+        // this Lambda is the only thing that decides what "history" means
+        // for a session. See fetchChatContext for the fetch/digest-cache
+        // mechanics (last 15 real turns; oldest 10 condensed into one
+        // cached digest, most recent 5 kept verbatim).
+        //
+        // NOT awaited here — started immediately so the fetch (and, on a
+        // digest cache miss, an LLM summarization call) runs CONCURRENTLY
+        // with the main workflow's preprocessor/orchestrator/workers/
+        // aggregator stages, none of which need chat history at all. Only
+        // synthesizerNode actually needs it, and it awaits this same
+        // promise right before use (see runMultiAgentWorkflow's
+        // chatHistoryPromise param) — so history is never silently
+        // dropped, it's just no longer pure upfront latency before the
+        // workflow even starts.
+        const chatHistoryPromise = fetchChatContext(chatSessionId);
+
+        // Separate, small, FAST query — the last 5 real turns, AWAITED
+        // here (unlike chatHistoryPromise above) because the classify+
+        // expand pre-step needs this BEFORE deciding whether to run the
+        // retrieval pipeline at all. This is a different query than
+        // chatHistoryPromise's 15-turn+digest fetch and does not block on
+        // or share a round trip with it.
+        const classifyLookbackRows = await fetchClassifyLookback(chatSessionId);
 
         const metadata = {
             statusCode: 200,
@@ -107,10 +372,19 @@ export const handler = awslambda.streamifyResponse(
                 query: userMessage
             }) + pad + "\n");
 
+            const previousTurns: PreviousTurnContext[] = classifyLookbackRows.map((r) => ({
+                userInput: r.userInput || "",
+                aiAnswer: r.aiAnswer || "",
+                aggregatedS3Path: r.aggregatedS3Path,
+            }));
+
             const finalState = await runMultiAgentWorkflow({
                 userQuery: userMessage,
                 requestId: requestId,
-                chatHistory: chatHistory,
+                chatSessionId: chatSessionId,
+                chatTime: chatTime,
+                chatHistoryPromise: chatHistoryPromise,
+                previousTurns: previousTurns,
                 llmProvider: llmProvider,
                 llmModelOrchestrator: orchestratorModel,
                 llmModelWorker: workerModel,
@@ -145,16 +419,29 @@ export const handler = awslambda.streamifyResponse(
 
             // Send final answer
             responseStream.write(JSON.stringify({ 
-                type: "response", 
-                requestId: requestId, 
+                type: "response",
+                requestId: requestId,
+                // Echo the server-generated chatTime so the client can adopt it
+                // as this message's stable id — it's the exact value used as the
+                // DynamoDB range key and the aggregator's S3 key for this turn
+                // (see persistChatTurn / aggregator-store.buildKey), so a later
+                // load/delete can target the backend row directly.
+                chatTime: chatTime,
                 data: {
                     answer: finalState.finalAnswer,
                     synthesisQuality: finalState.synthesisQuality,
                     metadata: {
+                        isFollowupQuery: finalState.isFollowupQuery,
+                        skippedRetrieval: finalState.skippedRetrieval,
                         entitiesFound: finalState.entitiesFound,
                         predicatesFound: finalState.predicatesFound,
                         communitiesIdentified: finalState.communitiesIdentified,
-                        strategies: finalState.strategies.map(s => ({ name: s.name, approach: s.approach })),
+                        // s.approach is only set on legacy ReAct-fallback strategies;
+                        // new-architecture specs use s.tool instead (graph_hop/
+                        // find_paths/community_explore) — report whichever is
+                        // actually populated rather than letting this silently
+                        // become "approach: undefined" for every primary-path query.
+                        strategies: finalState.strategies.map(s => ({ name: s.name, approach: s.tool ?? s.approach })),
                         resolutionMethod: finalState.resolutionMethod,
                         filesRead: finalState.filesRead,
                         resultsAnalyzed: finalState.resultsAnalyzed,
@@ -167,14 +454,33 @@ export const handler = awslambda.streamifyResponse(
             // Persist the turn to DynamoDB (best-effort). Done after the final
             // response so a DB issue never blocks the answer. Persisted even
             // when the workflow hit an error — the turn is still worth logging.
+            //
+            // NOTE: "evidence" now logs preprocessor_chunk_ids — the actual S3
+            // evidence chunk references the preprocessor surfaced (community_id
+            // + chunk_id pairs, see preprocessor.ts Step 9) — replacing the old
+            // preprocessor_evidence_ids field (raw Qdrant evidence_registry
+            // point IDs), which no longer exists in this architecture. This is
+            // the closest equivalent: a literal reference to which source
+            // material backed this turn's answer, not just extracted term names.
             await persistChatTurn({
                 chatSessionId,
-                chatTime: new Date().toISOString(),
+                // finalState.chatTime is the SAME value generated upfront
+                // (threaded through state) — falls back to the local
+                // chatTime variable only if something cleared it
+                // unexpectedly, never recomputed fresh here, since that
+                // would break the match with aggregatorNode's S3 upload key.
+                chatTime: finalState.chatTime || chatTime,
                 userInput: userMessage,
-                evidence: finalState.preprocessor_evidence_ids || [],
+                evidence: finalState.preprocessor_chunk_ids || [],
                 filteredEntities: finalState.preprocessor_entity_details || {},
                 filteredPredicates: finalState.preprocessor_predicate_details || {},
                 aiAnswer: finalState.finalAnswer || "",
+                // Present only when aggregatorNode actually ran and its S3
+                // upload succeeded (see aggregator-store.ts) — absent on a
+                // skipped-retrieval follow-up turn (nothing new was
+                // aggregated, so there's nothing new to persist) or when
+                // AGGREGATED_RESULTS_BUCKET isn't configured.
+                ...(finalState.aggregatedS3Path ? { aggregatedS3Path: finalState.aggregatedS3Path } : {}),
             });
 
         } catch (error) {

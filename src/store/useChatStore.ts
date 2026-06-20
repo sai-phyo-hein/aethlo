@@ -37,15 +37,21 @@ function buildGreeting(): Message {
  */
 function turnsToMessages(turns: ChatTurnRow[]): Message[] {
   const messages: Message[] = [];
-  turns.forEach((turn, i) => {
+  turns.forEach((turn) => {
     messages.push({
-      id: `load-${i}-u`,
+      // chatTime is unique per turn within a session (it's the DynamoDB range
+      // key), so it's a stable id. The assistant message uses chatTime directly
+      // — matching the LIVE path, where chat-section's response handler sets
+      // id = chatTime — so the evidence badge (which fetches
+      // {chatSessionId}/{chatTime}.md) can target a reloaded turn exactly like
+      // a fresh one. The user message is disambiguated with a -u suffix.
+      id: `${turn.chatTime}-u`,
       role: "user",
       content: turn.userInput || "",
       timestamp: new Date(turn.chatTime),
     });
     messages.push({
-      id: `load-${i}-a`,
+      id: turn.chatTime,
       role: "assistant",
       content: turn.aiAnswer || "(no response)",
       timestamp: new Date(turn.chatTime),
@@ -71,6 +77,12 @@ interface ChatState {
   selectSession: (id: string) => Promise<void>;
   refreshSessions: () => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
+
+  // Evidence dialog: the chatTime (= assistant message id) of the turn whose
+  // aggregated S3 file to show. null = dialog closed.
+  evidenceMessageId: string | null;
+  openEvidence: (messageId: string) => void;
+  closeEvidence: () => void;
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -138,4 +150,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       console.error("[ChatStore] Failed to delete session:", e);
     }
   },
+
+  evidenceMessageId: null,
+  openEvidence: (messageId) => set({ evidenceMessageId: messageId }),
+  closeEvidence: () => set({ evidenceMessageId: null }),
 }));

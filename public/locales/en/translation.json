@@ -14,6 +14,12 @@
       "hint": "Press Enter to send, Shift+Enter for new line"
     }
   },
+  "evidence": {
+    "title": "Evidence",
+    "close": "Close",
+    "notFound": "No evidence available for this message.",
+    "error": "Failed to load evidence"
+  },
   "language": {
     "label": "Language",
     "english": "English",

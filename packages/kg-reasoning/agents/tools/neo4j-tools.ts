@@ -59,20 +59,16 @@ class Neo4jToolsManager {
 
     // Start initialization
     this.initPromise = (async () => {
-      console.log("[Neo4j] Initializing connection...");
 
       // Fetch credentials from Secrets Manager if not provided
       const uri = this.neo4jUri || await fetchSecret("NEO4J_URI").catch(() => "bolt://localhost:7687");
       const user = this.neo4jUser || await fetchSecret("NEO4J_USER").catch(() => "neo4j");
       const password = this.neo4jPassword || await fetchSecret("NEO4J_PASSWORD").catch(() => "password");
 
-      console.log(`[Neo4j] Connecting to ${uri} as ${user}`);
-
       // Create driver
       this.driver = neo4j.driver(uri, neo4j.auth.basic(user, password));
       this.initialized = true;
 
-      console.log("[Neo4j] ✓ Connection initialized successfully");
     })();
 
     await this.initPromise;

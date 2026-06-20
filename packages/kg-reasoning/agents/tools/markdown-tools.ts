@@ -38,11 +38,34 @@ interface FileInfo {
 // canonical_id and name identify the entity; type describes what it is.
 const KEEP_NODE_PROPS = new Set(["name", "canonical_id", "type"]);
 
-// Relationship properties kept for synthesis.
-// type_name carries the semantic relation; community_id scopes it to a village.
-// Everything else (chunk_id, updated_at, status, label, embeddings, sparse
-// arrays, source/raw text) is indexing metadata irrelevant to the synthesizer.
-const KEEP_REL_PROPS = new Set(["community_id"]);
+// Relationship properties EXCLUDED from the surfaced "properties" object —
+// everything else passes through. This mirrors markdown_tools.py's
+// _REL_PROPERTY_EXCLUDE exactly:
+//   - community_id, chunk_id: already surfaced as their own top-level
+//     fields elsewhere in the slimmed result, excluded here to avoid
+//     duplication.
+//   - updated_at, label, status: graph-builder bookkeeping rather than
+//     semantic content. Observed data shows updated_at carrying the
+//     literal unevaluated string "datetime()" (not a real timestamp — a
+//     bug upstream in whatever wrote it), label duplicating the
+//     predicate's own type as an internal category tag, and status being
+//     a lifecycle flag ("Current") rather than a fact about the
+//     relationship. None of these are the attribute/causal-link/
+//     temporal-link content this module exists to preserve.
+//
+// This was previously a KEEP-list containing only "community_id" — that
+// silently dropped every other genuine edge property (attribute, causal
+// weight, temporal link, or anything else the graph builder wrote) before
+// a worker's markdown file was even created. The exclusion-list approach
+// is deliberately unconditional beyond what's listed above: edges carry
+// these properties inconsistently (some triples have a causal weight,
+// some don't; field names aren't guaranteed to match a requested key
+// exactly), so this passes through whatever actually exists rather than
+// guessing names.
+const REL_PROPERTY_EXCLUDE = new Set([
+  "community_id", "chunk_id",
+  "updated_at", "label", "status",
+]);
 
 /** Extract only name, canonical_id, type from a node. */
 function slimNode(value: any): Record<string, any> {
@@ -63,11 +86,37 @@ function slimRelCommunity(value: any): string | null {
 }
 
 /**
- * Render a path as an ordered chain: [node, predicate, node, predicate, node, ...].
+ * Return every relationship property NOT already broken out separately
+ * (community_id, chunk_id) and not graph-builder bookkeeping (updated_at,
+ * label, status) — e.g. attribute, causal_link/weight, temporal_link, or
+ * any other genuine edge property the graph builder wrote, whatever its
+ * name. This is what carries predicate attributes, causal-link weights,
+ * and temporal links through to the aggregator/synthesizer.
+ *
+ * Mirrors markdown_tools.py::_slim_rel_properties exactly.
+ */
+function slimRelProperties(value: any): Record<string, any> {
+  const props = value.properties ?? {};
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(props)) {
+    if (!REL_PROPERTY_EXCLUDE.has(k)) out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * Render a path as an ordered chain: [node, predicateEntry, node, predicateEntry, node, ...].
  *
  * Preserves connectivity — the synthesizer reads the chain left-to-right and
  * knows exactly which nodes are joined by which predicate, rather than receiving
  * two separate parallel arrays of nodes and relationships.
+ *
+ * Each predicateEntry is { predicate: "REL_TYPE", properties?: {...} } —
+ * NOT a bare string — so any genuine edge property (weight, temporal
+ * marker, etc.) on a path hop survives through to the synthesizer the
+ * same way a direct triple's properties do. properties is only included
+ * when non-empty, so hops without extra attributes don't carry a noisy
+ * empty object.
  */
 function slimPath(value: any): Record<string, any> {
   const nodes: any[] = value.nodes ?? [];
@@ -75,7 +124,10 @@ function slimPath(value: any): Record<string, any> {
   if (nodes.length === 0) return { chain: [] };
   const chain: any[] = [slimNode(nodes[0])];
   for (let i = 0; i < rels.length; i++) {
-    chain.push(slimRelType(rels[i]));
+    const relEntry: Record<string, any> = { predicate: slimRelType(rels[i]) };
+    const extraProps = slimRelProperties(rels[i]);
+    if (Object.keys(extraProps).length > 0) relEntry.properties = extraProps;
+    chain.push(relEntry);
     if (i + 1 < nodes.length) chain.push(slimNode(nodes[i + 1]));
   }
   const communitySet = new Set(
@@ -91,7 +143,15 @@ function slimValue(value: any): any {
   }
   const nodeType = value.type;
   if (nodeType === "node")         return slimNode(value);
-  if (nodeType === "relationship") return { predicate: slimRelType(value), community_id: slimRelCommunity(value) };
+  if (nodeType === "relationship") {
+    const entry: Record<string, any> = {
+      predicate: slimRelType(value),
+      community_id: slimRelCommunity(value),
+    };
+    const extraProps = slimRelProperties(value);
+    if (Object.keys(extraProps).length > 0) entry.properties = extraProps;
+    return entry;
+  }
   if (nodeType === "path")         return slimPath(value);
   const out: Record<string, any> = {};
   for (const [k, v] of Object.entries(value)) out[k] = slimValue(v);
@@ -105,7 +165,13 @@ function slimValue(value: any): any {
  *   { subject: {name, canonical_id, type},
  *     predicate: "REL_TYPE",
  *     object: {name, canonical_id, type},
- *     community_id: "..." }
+ *     community_id: "...",
+ *     chunk_id: ...,
+ *     properties?: {...} }
+ *
+ * properties carries any genuine edge attribute (causal weight, temporal
+ * marker, etc.) — only included when the relationship actually has one,
+ * via slimRelProperties' exclusion-list approach (see above).
  *
  * Path rows are rendered as a chain list so connectivity is explicit.
  * All other shapes are slimmed field-by-field.
@@ -121,15 +187,30 @@ function slimResult(result: QueryResult): QueryResult {
     typeof obj  === "object" && obj.type  === "node"
   ) {
     const community_id = result.community_id ?? slimRelCommunity(rel);
-    return {
+    const chunk_id = (rel.properties ?? {}).chunk_id ?? null;
+    const slimmed: QueryResult = {
       subject:      slimNode(subj),
       predicate:    slimRelType(rel),
       object:       slimNode(obj),
       community_id,
+      chunk_id,
     };
+    const extraProps = slimRelProperties(rel);
+    if (Object.keys(extraProps).length > 0) slimmed.properties = extraProps;
+    return slimmed;
   }
   // Path rows: keep only the path key (rendered as a chain), drop "rels"
   // which is the raw relationships(path) column and duplicates the chain.
+  //
+  // IMPORTANT: this preserves the SAME wrapper shape as the Python build
+  // ({ [pathKey]: {...} }) — callers downstream (aggregator, synthesizer)
+  // must unwrap through this "p"/"path" key, never assume "chain" sits at
+  // the top level of the result. This wrapper is exactly what caused the
+  // original Python aggregator bug (path results scored as 0.429 flat,
+  // grouped under "unknown") when every path-handling function checked
+  // "chain" in result directly instead of unwrapping first — fixed there
+  // via aggregator._unwrap_path; any TS port of the aggregator MUST do
+  // the equivalent unwrap, not assume this wrapper doesn't exist.
   const pathKey = "path" in result ? "path" : "p" in result ? "p" : null;
   if (pathKey) {
     return { [pathKey]: slimValue(result[pathKey]) };
@@ -154,6 +235,15 @@ export class MarkdownToolsManager {
     this.outputDir = outputDir ?? "/tmp/query_results";
     // Kick off directory creation — errors are caught inside ensureOutputDir
     this.ensureOutputDir();
+  }
+
+  /**
+   * Public accessor for the output directory — needed by aggregator.ts,
+   * which writes its own custom-named file ({timestamp}_aggregated_ranked.md)
+   * directly rather than through writeQueryResults' filename convention.
+   */
+  getOutputDir(): string {
+    return this.outputDir;
   }
 
   private async ensureOutputDir(): Promise<void> {
@@ -367,7 +457,7 @@ export class MarkdownToolsManager {
 
 let _manager: MarkdownToolsManager | null = null;
 
-function getManager(): MarkdownToolsManager {
+export function getManager(): MarkdownToolsManager {
   if (_manager === null) {
     const defaultPath = "/tmp/query_results";
     _manager = new MarkdownToolsManager(defaultPath);

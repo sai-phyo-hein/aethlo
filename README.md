@@ -91,7 +91,7 @@ Replace the placeholder values with your actual credentials. See `amplify/.env.e
 
 ```bash
 cd cmu-comm-intelligence
-AWS_PROFILE=<name> npx sst deploy --stage <stack_name>
+AWS_PROFILE=<name> npx sst deploy --stage <stack_name e.g. staging>
 ```
 
 5. **Start the development server**

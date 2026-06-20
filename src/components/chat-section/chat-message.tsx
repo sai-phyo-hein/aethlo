@@ -1,10 +1,11 @@
 import { Message, ThinkingStep } from "./index";
-import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2 } from "lucide-react";
+import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, FileQuestionMark } from "lucide-react";
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
+import { useChatStore } from "@/store/useChatStore";
 
 interface ChatMessageProps {
   message: Message;
@@ -63,6 +64,7 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
 
 export const ChatMessage = ({ message }: ChatMessageProps) => {
   const { t } = useTranslation();
+  const openEvidence = useChatStore((s) => s.openEvidence);
   const isUser = message.role === "user";
   const [isThinkingExpanded, setIsThinkingExpanded] = useState(true); // Auto-expand for streaming
 
@@ -119,16 +121,39 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
           </div>
         )}
         
-        <div
-          className={`rounded-2xl px-4 py-3 ${
-            isUser
-              ? "bg-[#4bb09a] text-white"
-              : "bg-zinc-100 text-zinc-900 dark:bg-zinc-800 dark:text-zinc-100"
-          }`}
-        >
-          <div className="text-sm leading-relaxed break-words chat-markdown">
-            <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>{message.content}</ReactMarkdown>
+        <div className="relative">
+          <div
+            className={`rounded-2xl px-4 py-3 ${
+              isUser
+                ? "bg-[#4bb09a] text-white"
+                : "bg-zinc-100 text-zinc-900 dark:bg-zinc-800 dark:text-zinc-100"
+            }`}
+          >
+            <div className="text-sm leading-relaxed break-words chat-markdown">
+              <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>{message.content}</ReactMarkdown>
+            </div>
           </div>
+          {/* Floating "view evidence" button pinned to the bubble's top-right
+              corner, outside it. Assistant messages only, and only once the
+              turn is done — content is the "Processing…" placeholder throughout
+              streaming and only becomes the real answer on the final response
+              chunk, so this is false during generation. Excludes the greeting
+              (id "1"). Opens the EvidenceDialog (message.id === chatTime is the
+              S3 key segment for this turn's aggregated file). */}
+          {!isUser &&
+            message.content &&
+            message.content !== t("chat.processing") &&
+            message.id !== "1" && (
+            <button
+              type="button"
+              onClick={() => openEvidence(message.id)}
+              aria-label={t("evidence.title")}
+              title={t("evidence.title")}
+              className="absolute -top-2 -right-2 flex items-center justify-center h-5 w-5 text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100 bg-white dark:bg-zinc-900 rounded-full border border-zinc-200 dark:border-zinc-700 shadow-sm transition-colors"
+            >
+              <FileQuestionMark className="h-4 w-4" />
+            </button>
+          )}
         </div>
         <span className="text-xs mt-1 px-2 text-zinc-500">
           {message.timestamp.toLocaleTimeString([], {

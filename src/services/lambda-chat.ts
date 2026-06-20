@@ -90,6 +90,32 @@ export const deleteChatSession = async (
   if (!res.ok) throw new Error(`deleteChatSession failed: ${res.status}`);
 };
 
+/**
+ * Fetch one turn's aggregated-retrieval markdown from S3 via the ChatHistory
+ * `evidence` action. chatTime is the assistant message's id (see
+ * chat-section's response handler + turnsToMessages). Returns the raw
+ * markdown string; throws with `.status` on the Error on failure — a 404
+ * means this turn has no aggregated file (skipped retrieval / predates the
+ * feature).
+ */
+export const fetchEvidence = async (
+  chatSessionId: string,
+  chatTime: string
+): Promise<string> => {
+  const res = await fetch(LAMBDA_URLS.chatHistory, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "evidence", chatSessionId, chatTime }),
+  });
+  if (!res.ok) {
+    const err = new Error(`fetchEvidence failed: ${res.status}`);
+    (err as Error & { status: number }).status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  return typeof data?.content === "string" ? data.content : "";
+};
+
 export const callLambdaChatHandler = async (
   request: ChatRequest,
   onChunk?: (data: any) => void
