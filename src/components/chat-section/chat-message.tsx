@@ -135,12 +135,14 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
           </div>
         )}
         
-        <div className="flex flex-col items-end">
-          {/* Floating action toolbar — rendered while hovered with content
-              (showActions). Assistant turns get Evidence/Copy/Download; user
-              messages get Copy only. */}
+        <div className="relative">
+          {/* Floating action toolbar — absolutely positioned above the bubble so
+              revealing it on hover doesn't shift the message. Assistant turns get
+              Evidence/Copy/Download; user messages get Copy only. */}
           {showActions && (
-            <MessageFloatingToolbar message={message} messageType={message.role} />
+            <div className="absolute bottom-full right-0 mb-1">
+              <MessageFloatingToolbar message={message} messageType={message.role} />
+            </div>
           )}
           <div
             className={`rounded-2xl px-4 py-3 ${
