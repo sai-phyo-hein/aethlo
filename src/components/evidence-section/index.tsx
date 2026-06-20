@@ -151,8 +151,11 @@ export const EvidenceDialog = () => {
             </div>
           ) : (
             <div className="text-sm leading-relaxed break-words chat-markdown text-zinc-800 dark:text-zinc-200">
+              {/* Strip HTML-comment lines (e.g. `<!-- AGENT: ... -->`) so they
+                  aren't rendered. `m` makes ^ match each line start; `\n?`
+                  removes the whole line (not just its contents). */}
               <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>
-                {content}
+                {content.replace(/^[ \t]*<!--.*\n?/gm, "")}
               </ReactMarkdown>
             </div>
           )}
