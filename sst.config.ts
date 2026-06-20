@@ -31,7 +31,7 @@ export default $config({
       environment: {
         REASONING_PROVIDER: "openrouter",
         EMBEDDING_PROVIDER: "openrouter",
-        ORCHESTRATOR_MODEL: "openai/gpt-4.1-nano",
+        ORCHESTRATOR_MODEL: "openai/gpt-4.1-mini",
         WORKER_MODEL: "openai/gpt-4.1-mini",
         SYNTHESIZER_MODEL: "openai/gpt-4.1-mini",
         OPENAI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
