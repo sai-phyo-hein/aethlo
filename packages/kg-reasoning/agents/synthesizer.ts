@@ -360,7 +360,6 @@ export class SynthesizerAgent {
    */
   async synthesizeAnswer(
     userQuery: string,
-    strategies?: Strategy[],
     aggregatedFilepath?: string | null,
     chatHistory?: ChatTurn[]
   ): Promise<SynthesisResult> {

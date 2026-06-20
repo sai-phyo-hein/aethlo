@@ -894,9 +894,7 @@ Replace the example UUIDs above with actual canonical_ids from your tool calls. 
 
       const messages: BaseMessage[] = [new HumanMessage({ content: enhancedQuery })];
 
-      const startTime = Date.now();
       const result = await this.agent.invoke({ messages });
-      const duration = Date.now() - startTime;
 
       let output = "";
       const intermediateSteps: IntermediateStep[] = [];

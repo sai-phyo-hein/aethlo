@@ -947,7 +947,6 @@ export async function synthesizerNode(
         // metadata only.
         const result = await synthesizerAgent.synthesizeAnswer(
             state.userQuery,
-            state.strategies,
             state.aggregatedFilepath,
             resolvedChatHistory
         );
