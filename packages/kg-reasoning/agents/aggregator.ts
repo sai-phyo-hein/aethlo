@@ -22,34 +22,49 @@
  * <!-- COMMUNITY_END: {community_id} -->
  * ```
  *
- * Two inputs feed in from the preprocessor that the old flat-JSON format
+ * Three inputs feed in from the preprocessor that the old flat-JSON format
  * (and the previous no-aggregator TS architecture) never had:
  *   - entityDetails / predicateDetails: canonical_id -> {name, raw_names}
  *     dicts, used to render the raw -> (linked) -> canonical name lines
  *   - chunkTexts: chunk_id -> {community_id, text} dicts (the preprocessor's
  *     own S3 fetch, see preprocessor.ts Step 9), used to populate "relevant
  *     content" with real source text instead of nothing
+ *   - chunkDetails: chunk_id -> {score, community_id, quote} dicts — "score"
+ *     is a normalized [0,1] relevance value between the user's query and
+ *     that chunk, already computed by the preprocessor's evidence search
+ *     (qdrant-tools.ts's searchEvidence normalizes it at the source
+ *     regardless of whether the underlying retrieval was dense-only cosine
+ *     similarity or hybrid dense+sparse RRF fusion). This is the primary
+ *     signal scoreResult uses now.
  *
- * SCORING APPROACH (semantic signal-aware):
- * Naive keyword overlap between the query and result text fails for
- * knowledge graph triples because:
- *   - The query says "issues" but the graph stores "OralHealthProblem",
- *     "EnvironmentalImpact", "IMPACT_ON" — none of which share tokens with
- *     "issues" or "problems"
- *   - Community ID tokens ("village", "1", "หมู่") match every result
- *     equally since all results share the same community_id, making the
- *     overlap score a constant that doesn't distinguish anything
+ * SCORING APPROACH (v3 — embedding-aware, no hardcoded categories):
+ * An earlier version mapped node types and predicates to hand-picked
+ * relevance weights per query "intent" (issue/people/activity), guessed in
+ * advance. That breaks for any query, type, or predicate whose wording
+ * wasn't anticipated — a query about "irrigation" when the hardcoded table
+ * only knows "issue"/"people"/"activity", or a new node type added to the
+ * graph after the table was written. Relevance for unseen vocabulary was
+ * exactly zero until someone edited the table.
  *
- * The scorer combines three signals:
- * 1. Query token overlap (stripped of community/location tokens that
- *    appear in every result and add noise)
- * 2. Semantic type signal — node types and predicate names are mapped to
- *    a relevance weight based on the query's intent category (issues/
- *    problems, people, activities, organizations, etc.)
- * 3. Predicate directionality bonus — predicates like IMPACT_ON,
- *    HAS_AFFECTING_FACTORS, CREATES_IMPACT_FROM score higher for issue
- *    queries than structural predicates like IS, HAS_EXPERTISE_IN,
- *    HOLDS_EVENTS_OF
+ * This version replaces all of that with two query-aware signals, neither
+ * of which requires anticipating vocabulary in advance:
+ * 1. EMBEDDING SIMILARITY (primary). Every triple is evidenced by a
+ *    specific chunk_id (markdown-tools.ts's slimResult pulls it off the
+ *    originating Neo4j edge's properties), and every path hop now carries
+ *    its own chunk_id the same way (markdown-tools.ts's slimPath surfaces
+ *    it instead of stripping it). Looking that score up per result means
+ *    the retrieval layer, not a hand-written table, decides how relevant a
+ *    result's underlying evidence is, for triples and multi-hop paths
+ *    alike.
+ * 2. LEXICAL OVERLAP (secondary). Plain token overlap between the query
+ *    and the result's own subject/predicate/object names (or, for paths,
+ *    its chain's node names), stripped of community/location noise
+ *    tokens — catches exact-term matches a chunk-level embedding score
+ *    can blur.
+ *
+ * chunkDetails must be passed in (state.preprocessor_chunk_details) for
+ * signal 1 to be available; without it, scoring degrades to lexical
+ * overlap only.
  */
 
 import { getManager as getMdManager } from "./tools/markdown-tools";
@@ -57,61 +72,11 @@ import { getManager as getMdManager } from "./tools/markdown-tools";
 const RESULT_BLOCK_RE = /### Result \d+\s*\n```json\s*\n([\s\S]*?)\n```/g;
 const WORD_RE = /[a-zA-Z0-9ก-๙]+/gu;
 
-// Query intent signals -> which node types and predicates carry weight
-const ISSUE_QUERY_TOKENS = new Set([
-  "issue", "issues", "problem", "problems", "challenge", "challenges",
-  "concern", "concerns", "difficulty", "difficulties", "obstacle", "obstacles",
-  "ปัญหา", "อุปสรรค", "ความยาก",
-]);
-
-const PEOPLE_QUERY_TOKENS = new Set([
-  "who", "person", "people", "leader", "leaders", "member", "members",
-  "resident", "residents", "คน", "ผู้นำ", "สมาชิก",
-]);
-
-const ACTIVITY_QUERY_TOKENS = new Set([
-  "activity", "activities", "event", "events", "do", "does", "doing",
-  "กิจกรรม", "งาน",
-]);
-
-// Node type -> base relevance score for each intent category
-const TYPE_SCORES: Record<string, Record<string, number>> = {
-  impact:                   { issue: 1.0, people: 0.1, activity: 0.2 },
-  directimpact:             { issue: 1.0, people: 0.1, activity: 0.2 },
-  healthimpact:             { issue: 1.0, people: 0.3, activity: 0.1 },
-  environmentalimpact:      { issue: 1.0, people: 0.1, activity: 0.2 },
-  environmentalimpactvalue: { issue: 0.9, people: 0.1, activity: 0.1 },
-  socialimpact:             { issue: 0.9, people: 0.3, activity: 0.2 },
-  economicimpact:           { issue: 0.9, people: 0.1, activity: 0.1 },
-  oralhealthproblem:        { issue: 1.0, people: 0.2, activity: 0.1 },
-  researchtopic:            { issue: 0.7, people: 0.1, activity: 0.2 },
-  person:                   { issue: 0.2, people: 1.0, activity: 0.3 },
-  leader:                   { issue: 0.2, people: 1.0, activity: 0.3 },
-  communityworkergroup:     { issue: 0.3, people: 0.6, activity: 0.5 },
-  waterusergroup:           { issue: 0.3, people: 0.4, activity: 0.4 },
-  socialcapitalactivity:    { issue: 0.2, people: 0.3, activity: 0.8 },
-  waterupplyservice:        { issue: 0.3, people: 0.1, activity: 0.5 },
-};
-
-// Predicate -> base relevance score for each intent
-const PREDICATE_SCORES: Record<string, Record<string, number>> = {
-  IMPACT_ON:                                          { issue: 1.0, people: 0.2, activity: 0.2 },
-  HAS_AFFECTING_FACTORS:                               { issue: 0.9, people: 0.1, activity: 0.2 },
-  CREATES_IMPACT_FROM:                                 { issue: 0.9, people: 0.1, activity: 0.2 },
-  IMPACTS_REDUCTION_OF:                                { issue: 0.8, people: 0.1, activity: 0.1 },
-  HAS_PROBLEM:                                         { issue: 1.0, people: 0.1, activity: 0.1 },
-  CAUSES:                                              { issue: 0.8, people: 0.1, activity: 0.1 },
-  LEADS_TO:                                            { issue: 0.7, people: 0.2, activity: 0.3 },
-  IS_MEMBER_OF:                                        { issue: 0.1, people: 0.9, activity: 0.3 },
-  IS_LEADER_OF:                                        { issue: 0.1, people: 1.0, activity: 0.3 },
-  HAS_EXPERTISE_IN:                                    { issue: 0.1, people: 0.2, activity: 0.5 },
-  IS:                                                   { issue: 0.0, people: 0.1, activity: 0.1 },
-  HOLDS_EVENTS_AND_ACTIVITIES_OF_SOCIAL_CAPITAL:       { issue: 0.1, people: 0.2, activity: 0.8 },
-  HAS_MANAGEMENT_OF_WORK_AND_ACTIVITIES:               { issue: 0.1, people: 0.2, activity: 0.7 },
-};
-
 // Community/location tokens that appear in every result's community_id and
-// add noise to overlap scoring — strip these before computing token overlap.
+// add noise to lexical overlap scoring — strip these before computing
+// overlap. This is NOT a relevance judgment about query meaning, just a
+// structural fact about this pipeline's data: every triple in a community
+// carries that community's id/number tokens regardless of content.
 const NOISE_TOKENS = new Set([
   "village", "หมู่", "หมู่บ้าน", "moo", "1", "2", "3", "4", "5",
   "6", "7", "8", "9", "10", "community", "ชุมชน",
@@ -121,11 +86,24 @@ const NOISE_TOKENS = new Set([
 // 100+ matches (real observed volumes) could dominate the file even after
 // the global maxResults cap, since that cap operates across all
 // communities combined, not per community.
-const MAX_RELATIONSHIPS_PER_COMMUNITY = 40;
+const MAX_RELATIONSHIPS_PER_COMMUNITY = 50;
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+/**
+ * chunk_id -> {score, community_id, quote}, produced by the preprocessor.
+ * "score" is a normalized [0,1] relevance value between the user's query
+ * and that chunk — see qdrant-tools.ts's searchEvidence for why this is
+ * normalized at the source regardless of retrieval path (dense-only
+ * cosine similarity vs. hybrid RRF fusion are not the same scale).
+ */
+export interface ChunkDetailEntry {
+  score?: number | null;
+  community_id?: string | null;
+  quote?: string;
+}
 
 export interface ChunkTextEntry {
   community_id?: string | null;
@@ -204,24 +182,6 @@ function setDifference(a: Set<string>, b: Set<string>): Set<string> {
   return out;
 }
 
-/** Detect the dominant intent category from the query token set. */
-function detectIntent(queryTokens: Set<string>): "issue" | "people" | "activity" | "general" {
-  const scores: Record<string, number> = {
-    issue: setIntersectionSize(queryTokens, ISSUE_QUERY_TOKENS),
-    people: setIntersectionSize(queryTokens, PEOPLE_QUERY_TOKENS),
-    activity: setIntersectionSize(queryTokens, ACTIVITY_QUERY_TOKENS),
-  };
-  let best: "issue" | "people" | "activity" = "issue";
-  let bestScore = -1;
-  for (const k of ["issue", "people", "activity"] as const) {
-    if (scores[k] > bestScore) {
-      bestScore = scores[k];
-      best = k;
-    }
-  }
-  return bestScore > 0 ? best : "general";
-}
-
 /** Pull every string value out of a slimmed result object. */
 function flattenText(result: any): string {
   const parts: string[] = [];
@@ -239,36 +199,88 @@ function flattenText(result: any): string {
 }
 
 /**
- * Score a single result using token overlap + semantic type/predicate signals.
- * Returns a float in [0, 2.0] — higher is more relevant.
+ * Every chunk_id a result is evidenced by, as strings (matching the string
+ * keys chunkDetails/chunkTexts use). Triples carry a single top-level
+ * chunk_id (markdown-tools.ts's slimResult reads it off the Neo4j
+ * relationship's own properties). Paths carry a chunk_ids LIST inside
+ * their unwrapped chain dict (markdown-tools.ts's slimPath surfaces each
+ * hop's chunk_id the same way slimResult does for triples) since a
+ * multi-hop path can be evidenced by more than one source chunk.
  */
-function scoreResult(result: any, queryTokens: Set<string>, intent: string): number {
-  // Strip noise tokens before overlap — community_id tokens appear in
-  // every result and drown out meaningful signal.
+function resultChunkIds(result: any): string[] {
+  const chunkId = result?.chunk_id;
+  if (chunkId !== undefined && chunkId !== null && chunkId !== "") {
+    return [String(chunkId)];
+  }
+
+  const pathData = unwrapPath(result);
+  if (pathData !== null) {
+    const ids: any[] = pathData.chunk_ids || [];
+    return ids.filter((cid) => cid !== undefined && cid !== null && cid !== "").map(String);
+  }
+
+  return [];
+}
+
+/**
+ * Score a single result by combining two query-aware signals — no
+ * hardcoded category/type/predicate tables:
+ *
+ * 1. EMBEDDING SIMILARITY (primary, when available): the result's own
+ *    evidence chunk(s) were already scored against the user's query by
+ *    the preprocessor's evidence search. This is normalized to a
+ *    comparable [0, 1] relevance value at the source (qdrant-tools.ts's
+ *    searchEvidence) regardless of whether that chunk was matched via
+ *    dense-only cosine similarity or hybrid dense+sparse RRF fusion.
+ * 2. LEXICAL OVERLAP (secondary): plain token overlap between the query
+ *    and the result's own text (names, predicate, properties). This stays
+ *    useful for exact terms that embedding similarity can blur across a
+ *    whole chunk, and costs nothing extra since it's derived purely from
+ *    the query and the result itself — not from any hardcoded category
+ *    mapping.
+ *
+ * Returns a float, roughly in [0, 2.0] but not hard-capped the way the
+ * old version was, since embeddingScore is already normalized to [0, 1]
+ * at the source.
+ *
+ * When NO chunkDetails are available for a result (chunk_id/chunk_ids
+ * entirely missing, or the caller didn't pass chunkDetails at all), this
+ * degrades gracefully to lexical-overlap-only scoring. With markdown-
+ * tools.ts's slimPath surfacing chunk_ids per hop, this applies equally
+ * to triples and paths.
+ */
+function scoreResult(
+  result: any,
+  queryTokens: Set<string>,
+  chunkDetails: Record<string, ChunkDetailEntry>
+): number {
+  if (!result || typeof result !== "object") return 0.0;
+
   const cleanQuery = setDifference(queryTokens, NOISE_TOKENS);
 
+  // ---- Signal 1: embedding similarity via evidenced chunk(s) ----------
+  let embeddingScore = 0.0;
+  const chunkIds = resultChunkIds(result);
+  if (chunkIds.length && chunkDetails) {
+    const chunkScores = chunkIds
+      .map((cid) => chunkDetails[cid]?.score)
+      .filter((s): s is number => typeof s === "number");
+    if (chunkScores.length) {
+      // A triple/path can be evidenced by more than one chunk_id — take
+      // the best, not the average, so the strongest real evidence wins.
+      embeddingScore = Math.max(...chunkScores);
+    }
+  }
+
+  // ---- Signal 2: lexical overlap (query-derived, not category-derived) -
   const flatText = flattenText(result);
   const resultTokens = setDifference(tokenize(flatText), NOISE_TOKENS);
-
   const tokenOverlap = cleanQuery.size
     ? setIntersectionSize(cleanQuery, resultTokens) / Math.max(cleanQuery.size, 1)
     : 0.0;
 
-  let subjectType = "";
-  let objectType = "";
-  let predicate = "";
-
-  if (result.subject && typeof result.subject === "object") {
-    subjectType = (result.subject.type || "").toLowerCase();
-  }
-  if (result.object && typeof result.object === "object") {
-    objectType = (result.object.type || "").toLowerCase();
-  }
-  if ("predicate" in result) {
-    predicate = result.predicate || "";
-  }
-
-  // For evidence chunk results
+  // For evidence chunk results — same lexical-only treatment as before,
+  // since these results ARE the evidence text itself.
   if ("evidence_quote" in result || "evidence_quote_en" in result) {
     const quoteTokens = setDifference(
       tokenize((result.evidence_quote_en || "") + " " + (result.evidence_quote || "")),
@@ -277,10 +289,14 @@ function scoreResult(result: any, queryTokens: Set<string>, intent: string): num
     const quoteOverlap = cleanQuery.size
       ? setIntersectionSize(cleanQuery, quoteTokens) / Math.max(cleanQuery.size, 1)
       : 0.0;
-    return Math.min(2.0, tokenOverlap + quoteOverlap);
+    return tokenOverlap + quoteOverlap;
   }
 
-  // For path/chain results
+  // For path/chain results — chunk_ids (one per hop, deduplicated) are
+  // surfaced by markdown-tools.ts's slimPath, so paths get the same
+  // embedding-similarity signal triples do. embeddingScore above already
+  // covers this; this branch adds the path-specific lexical signal:
+  // overlap against the chain's own node names.
   const pathData = unwrapPath(result);
   if (pathData !== null) {
     const chain: any[] = pathData.chain || [];
@@ -291,32 +307,28 @@ function scoreResult(result: any, queryTokens: Set<string>, intent: string): num
     const chainOverlap = cleanQuery.size
       ? setIntersectionSize(cleanQuery, chainTokens) / Math.max(cleanQuery.size, 1)
       : 0.0;
-    return Math.min(2.0, tokenOverlap + chainOverlap);
+    const lexicalSignal = Math.max(tokenOverlap, chainOverlap);
+    return embeddingScore + lexicalSignal;
   }
 
-  // Type-based semantic score
-  let typeScore = 0.0;
-  if (intent !== "general") {
-    const subjWeight = (TYPE_SCORES[subjectType] || {})[intent] || 0.0;
-    const objWeight = (TYPE_SCORES[objectType] || {})[intent] || 0.0;
-    typeScore = Math.max(subjWeight, objWeight);
-  }
-
-  // Predicate-based semantic score
-  const predScore = intent !== "general" ? (PREDICATE_SCORES[predicate] || {})[intent] || 0.0 : 0.0;
-
-  // Also check if object/subject name contains query-relevant text
+  // Triple case: combine both signals. Embedding similarity is the
+  // primary term since it's a real measurement of query relevance;
+  // lexical overlap rescues exact-term matches the embedding may have
+  // blurred, without letting raw keyword stuffing alone dominate.
   const subjName = result.subject && typeof result.subject === "object" ? result.subject.name || "" : "";
   const objName = result.object && typeof result.object === "object" ? result.object.name || "" : "";
+  const predName = typeof result.predicate === "string" ? result.predicate : "";
   const nameTokens = setDifference(
-    new Set([...tokenize(subjName), ...tokenize(objName)]),
+    new Set([...tokenize(subjName), ...tokenize(objName), ...tokenize(predName)]),
     NOISE_TOKENS
   );
   const nameOverlap = cleanQuery.size
     ? setIntersectionSize(cleanQuery, nameTokens) / Math.max(cleanQuery.size, 1)
     : 0.0;
 
-  return Math.min(2.0, tokenOverlap + typeScore + predScore + nameOverlap);
+  const lexicalSignal = Math.max(tokenOverlap, nameOverlap);
+
+  return embeddingScore + lexicalSignal;
 }
 
 // ---------------------------------------------------------------------------
@@ -326,12 +338,17 @@ function scoreResult(result: any, queryTokens: Set<string>, intent: string): num
 /** Build a dedup key for a slimmed result. */
 function resultKey(result: any): string {
   if ("subject" in result && "predicate" in result && "object" in result) {
-    const subjId = (result.subject || {}).canonical_id || "";
-    const objId = (result.object || {}).canonical_id || "";
-    return JSON.stringify(["triple", subjId, result.predicate || "", objId]);
+    const subj = result.subject;
+    const obj = result.object;
+    if (subj && typeof subj === "object" && obj && typeof obj === "object") {
+      const subjId = subj.canonical_id || "";
+      const objId = obj.canonical_id || "";
+      const pred = result.predicate || "";
+      return JSON.stringify(["triple", subjId, pred, objId]);
+    }
   }
 
-  if ("chunk_id" in result) {
+  if ("chunk_id" in result && result.chunk_id) {
     return JSON.stringify(["chunk", result.chunk_id]);
   }
 
@@ -356,6 +373,35 @@ function stableStringify(value: any): string {
 }
 
 /**
+ * Validate that a parsed result has the minimum required structure to be
+ * processable as a triple, path, or chunk.
+ */
+function isValidResult(result: any): boolean {
+  if (!result || typeof result !== "object") return false;
+
+  if ("subject" in result && "predicate" in result && "object" in result) {
+    const subj = result.subject;
+    const obj = result.object;
+    return (
+      subj && typeof subj === "object" &&
+      obj && typeof obj === "object" &&
+      typeof result.predicate === "string" && result.predicate.trim() !== ""
+    );
+  }
+
+  const pathData = unwrapPath(result);
+  if (pathData !== null && Array.isArray(pathData.chain)) {
+    return pathData.chain.length > 0;
+  }
+
+  if ("chunk_id" in result && result.chunk_id) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Parse the ```json blocks out of one worker markdown file.
  */
 async function extractResultsFromFile(filepath: string): Promise<any[]> {
@@ -370,7 +416,9 @@ async function extractResultsFromFile(filepath: string): Promise<any[]> {
   const results: any[] = [];
   for (const match of content.matchAll(RESULT_BLOCK_RE)) {
     try {
-      results.push(JSON.parse(match[1]));
+      const parsed = JSON.parse(match[1]);
+      if (!isValidResult(parsed)) continue;
+      results.push(parsed);
     } catch {
       continue;
     }
@@ -414,21 +462,30 @@ function resultCommunityIds(result: any): string[] {
  * separately by renderPathLine.
  */
 function renderRelationshipLine(result: any): string | null {
+  if (!result || typeof result !== "object") return null;
   if (!("subject" in result && "predicate" in result && "object" in result)) return null;
 
-  const subj = result.subject || {};
-  const obj = result.object || {};
-  const subjName = typeof subj === "object" ? subj.name ?? "?" : String(subj);
-  const objName = typeof obj === "object" ? obj.name ?? "?" : String(obj);
-  const predicate = result.predicate ?? "?";
+  const subj = result.subject;
+  const obj = result.object;
+  const pred = result.predicate;
 
-  let line = `${subjName} -> (${predicate}) -> ${objName}`;
+  if (!subj || typeof subj !== "object") return null;
+  if (!obj || typeof obj !== "object") return null;
+  if (typeof pred !== "string" || !pred.trim()) return null;
 
-  const properties = result.properties || {};
-  const extra = Object.entries(properties)
-    .filter(([, v]) => v !== null && v !== undefined)
-    .map(([k, v]) => `${k}: ${v}`);
-  if (extra.length) line += " | " + extra.join(" | ");
+  const subjName = typeof subj.name === "string" && subj.name.trim() ? subj.name : null;
+  const objName = typeof obj.name === "string" && obj.name.trim() ? obj.name : null;
+  if (!subjName || !objName) return null;
+
+  let line = `${subjName} -> (${pred}) -> ${objName}`;
+
+  const properties = result.properties;
+  if (properties && typeof properties === "object") {
+    const extra = Object.entries(properties)
+      .filter(([, v]) => v !== null && v !== undefined)
+      .map(([k, v]) => `${k}: ${v}`);
+    if (extra.length) line += " | " + extra.join(" | ");
+  }
 
   return line;
 }
@@ -623,6 +680,14 @@ export function splitByCommunity(content: string): [string, string][] {
  *   metadata_registry. Rendered into each community's heading so the
  *   synthesizer never has to infer "Village 1" from an opaque internal ID
  *   string like หมู่-1_village-1.
+ * @param chunkDetails - state.preprocessor_chunk_details — chunk_id ->
+ *   {score, community_id, quote}. "score" is a normalized [0,1] relevance
+ *   value between the user's (expanded) query and that chunk, computed by
+ *   the preprocessor's evidence search. This is the primary signal
+ *   scoreResult uses for ranking instead of any hardcoded node-type or
+ *   predicate weight table. Distinct from chunkTexts, which carries
+ *   fetched S3 text but drops the score field. When omitted, scoring
+ *   degrades to lexical overlap only.
  * @param maxResults - Hard cap on unique results passed to the synthesizer
  *
  * NOTE ON FILE LOCATION: this reads/writes through markdown-tools.ts's
@@ -642,10 +707,10 @@ export async function aggregateResults(
   predicateDetails: Record<string, CanonicalDetail> = {},
   chunkTexts: Record<string, ChunkTextEntry> = {},
   communityLabels: Record<string, string> = {},
+  chunkDetails: Record<string, ChunkDetailEntry> = {},
   maxResults: number = 200
 ): Promise<AggregateResult> {
   const queryTokens = tokenize(userQuery);
-  const intent = detectIntent(queryTokens);
 
   const seen: Record<string, ScoredItem> = {};
 
@@ -653,7 +718,7 @@ export async function aggregateResults(
     const results = await extractResultsFromFile(filepath);
     for (const result of results) {
       const key = resultKey(result);
-      const score = scoreResult(result, queryTokens, intent);
+      const score = scoreResult(result, queryTokens, chunkDetails);
 
       const existing = seen[key];
       if (!existing || score > existing.score) {
@@ -668,21 +733,6 @@ export async function aggregateResults(
   }
 
   const ranked = seenValues.sort((a, b) => b.score - a.score).slice(0, maxResults);
-
-  // Log top-5 scores for debugging
-  for (const item of ranked.slice(0, 5)) {
-    const r = item.result;
-    let desc: string;
-    if (unwrapPath(r) !== null) {
-      desc = renderPathLine(r) || "[empty path]";
-    } else {
-      const subj = r.subject && typeof r.subject === "object" ? r.subject.name || "?" : "?";
-      const pred = r.predicate || "?";
-      const obj = r.object && typeof r.object === "object" ? r.object.name || "?" : "?";
-      desc = `${subj} —[${pred}]→ ${obj}`;
-    }
-    console.debug(`  [aggregate] score=${item.score.toFixed(3)}  ${desc}`);
-  }
 
   const filepath = await writeAggregatedFile(
     ranked, userQuery, entityDetails, predicateDetails, chunkTexts, communityLabels

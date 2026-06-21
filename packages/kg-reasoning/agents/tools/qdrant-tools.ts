@@ -90,6 +90,8 @@ interface EvidenceResult {
     id: string;
     query: string;
     score: number;
+    raw_score: number;
+    is_rrf: boolean;
     chunk_id: string;
     entities: string[];
     predicates: string[];
@@ -331,6 +333,16 @@ class QdrantToolsManager {
      * Each language issues a hybrid prefetch (dense + sparse) fused via RRF.
      * Falls back to dense-only if sparse vectors are unavailable.
      * Deduplicates across languages by point ID (keeps best score).
+     *
+     * Every result's `score` is always a relevance value on a comparable
+     * [0, 1] scale, regardless of which retrieval path produced it: dense-
+     * only results keep their real cosine similarity; RRF results are
+     * min-max normalized against that query's own RRF result set (RRF's
+     * raw score is rank-based, not a similarity, and the two are not
+     * comparable or combinable without this normalization — see the
+     * normalization comment below). `raw_score` (the original, unnormalized
+     * Qdrant score) and `is_rrf` are included for debugging/audit only and
+     * should not be used for ranking math.
      */
     async searchEvidence(
         queryTexts: string[],
@@ -451,12 +463,16 @@ class QdrantToolsManager {
         // RRF fusion scores are rank-based (0.01–0.03) and must NOT be filtered
         // by the caller threshold (a cosine-similarity floor). Dense-only results
         // retain threshold filtering since their scores are cosine similarities.
-        const resultsMap: Record<string, { seen: Record<string, number>; pointsById: Record<string, any> }> = {};
+        const resultsMap: Record<string, {
+            seen: Record<string, number>;
+            pointsById: Record<string, any>;
+            isRrfById: Record<string, boolean>;
+        }> = {};
         for (const result of taskResults) {
             if (!result) continue;
             const { queryText, points, isRrf } = result;
             if (!resultsMap[queryText]) {
-                resultsMap[queryText] = { seen: {}, pointsById: {} };
+                resultsMap[queryText] = { seen: {}, pointsById: {}, isRrfById: {} };
             }
             const entry = resultsMap[queryText];
             for (const point of points) {
@@ -467,12 +483,37 @@ class QdrantToolsManager {
                 if (!(pid in entry.seen) || point.score > entry.seen[pid]) {
                     entry.seen[pid] = point.score;
                     entry.pointsById[pid] = point;
+                    entry.isRrfById[pid] = isRrf;
                 }
             }
         }
 
         const results: EvidenceResult[] = [];
         for (const [queryText, entry] of Object.entries(resultsMap)) {
+            // RRF fusion scores (Σ 1/(k + rank), Qdrant's default k=60) are
+            // bounded by rank position, not by how similar a result actually
+            // is to the query — comparing or combining them directly with a
+            // dense-only cosine similarity (as any downstream consumer
+            // naturally would, since both are just floats called "score")
+            // silently produces meaningless rankings. Min-max normalize RRF
+            // scores within this query's own RRF result set — the
+            // top-ranked result becomes 1.0, the lowest becomes 0.0 — so
+            // every score returned by this function is on a comparable
+            // [0, 1] relevance scale regardless of which retrieval path
+            // produced it. Dense-only scores are left untouched; they're
+            // already a real similarity on that scale.
+            const rrfPids = Object.keys(entry.isRrfById).filter(pid => entry.isRrfById[pid]);
+            const normalizedScore: Record<string, number> = {};
+            if (rrfPids.length > 0) {
+                const rrfScores = rrfPids.map(pid => entry.seen[pid]);
+                const lo = Math.min(...rrfScores);
+                const hi = Math.max(...rrfScores);
+                const span = hi - lo;
+                for (const pid of rrfPids) {
+                    normalizedScore[pid] = span > 0 ? (entry.seen[pid] - lo) / span : 1.0;
+                }
+            }
+
             for (const point of Object.values(entry.pointsById)) {
                 const pid = String(point.id);
                 // chunk_id resolution order (mirrors qdrant_tools.py::search_evidence
@@ -488,10 +529,18 @@ class QdrantToolsManager {
                     point.payload?.source_id ??
                     point.payload?.source_ref ??
                     pid;
+                const isRrf = entry.isRrfById[pid] ?? false;
                 results.push({
                     id: pid,
                     query: queryText,
-                    score: point.score,
+                    // Always a comparable [0, 1] relevance value regardless
+                    // of retrieval path — see normalization above.
+                    score: isRrf ? normalizedScore[pid] : point.score,
+                    // Original, unnormalized Qdrant score — informational
+                    // only, never used in ranking math (its scale depends
+                    // on is_rrf).
+                    raw_score: point.score,
+                    is_rrf: isRrf,
                     chunk_id: chunkId,
                     entities: point.payload?.entities || [],
                     predicates: point.payload?.predicates || [],

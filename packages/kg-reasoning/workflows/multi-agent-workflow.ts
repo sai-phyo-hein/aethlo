@@ -777,7 +777,8 @@ export async function aggregatorNode(
             updatedState.preprocessor_entity_details,
             updatedState.preprocessor_predicate_details,
             updatedState.preprocessor_chunk_texts,
-            updatedState.preprocessor_community_labels
+            updatedState.preprocessor_community_labels,
+            updatedState.preprocessor_chunk_details
         );
 
         let finalState = updateStateFromAggregator(updatedState, result);

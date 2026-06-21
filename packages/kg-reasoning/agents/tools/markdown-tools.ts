@@ -95,6 +95,16 @@ function slimRelCommunity(value: any): string | null {
   return (value.properties ?? {}).community_id ?? null;
 }
 
+/** Extract chunk_id from a relationship, or null. Same pattern as
+ * slimRelCommunity — lets slimPath surface each hop's chunk_id as its own
+ * top-level field, exactly how slimResult already does for triples,
+ * instead of relying on slimRelProperties (which deliberately excludes
+ * chunk_id from the generic properties passthrough to avoid duplicating
+ * it there). */
+function slimRelChunkId(value: any): any {
+  return (value.properties ?? {}).chunk_id ?? null;
+}
+
 /**
  * Return every relationship property NOT already broken out separately
  * (community_id, chunk_id) and not graph-builder bookkeeping (updated_at,
@@ -121,20 +131,30 @@ function slimRelProperties(value: any): Record<string, any> {
  * knows exactly which nodes are joined by which predicate, rather than receiving
  * two separate parallel arrays of nodes and relationships.
  *
- * Each predicateEntry is { predicate: "REL_TYPE", properties?: {...} } —
+ * Each predicateEntry is { predicate: "REL_TYPE", chunk_id?, properties?: {...} } —
  * NOT a bare string — so any genuine edge property (weight, temporal
  * marker, etc.) on a path hop survives through to the synthesizer the
- * same way a direct triple's properties do. properties is only included
- * when non-empty, so hops without extra attributes don't carry a noisy
- * empty object.
+ * same way a direct triple's properties do. chunk_id is surfaced the same
+ * top-level way slimResult already does for triples — without it, the
+ * aggregator's per-hop embedding-similarity lookup has nothing to key
+ * into, and a path's relevance can only ever be judged on lexical overlap
+ * of its node names. properties/chunk_id are only included when present,
+ * so hops without extra attributes or evidence don't carry noisy
+ * placeholders.
+ *
+ * community_ids and chunk_ids are both path-level, deduplicated lists —
+ * a multi-hop path can cross community boundaries or be evidenced by more
+ * than one source chunk, one per hop.
  */
 function slimPath(value: any): Record<string, any> {
   const nodes: any[] = value.nodes ?? [];
   const rels:  any[] = value.relationships ?? [];
-  if (nodes.length === 0) return { chain: [] };
+  if (nodes.length === 0) return { chain: [], community_ids: [], chunk_ids: [] };
   const chain: any[] = [slimNode(nodes[0])];
   for (let i = 0; i < rels.length; i++) {
     const relEntry: Record<string, any> = { predicate: slimRelType(rels[i]) };
+    const chunkId = slimRelChunkId(rels[i]);
+    if (chunkId !== null && chunkId !== "") relEntry.chunk_id = chunkId;
     const extraProps = slimRelProperties(rels[i]);
     if (Object.keys(extraProps).length > 0) relEntry.properties = extraProps;
     chain.push(relEntry);
@@ -143,7 +163,10 @@ function slimPath(value: any): Record<string, any> {
   const communitySet = new Set(
     rels.map(slimRelCommunity).filter((c): c is string => c !== null)
   );
-  return { chain, community_ids: [...communitySet] };
+  const chunkIdSet = new Set(
+    rels.map(slimRelChunkId).filter((c) => c !== null && c !== "").map(String)
+  );
+  return { chain, community_ids: [...communitySet], chunk_ids: [...chunkIdSet] };
 }
 
 /** Slim a single Neo4j value — used for non-triple row fields. */
