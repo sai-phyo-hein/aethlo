@@ -27,5 +27,85 @@
     "label": "Language",
     "english": "English",
     "thai": "Thai"
+  },
+  "cooking": {
+    "header": {
+      "thinking": "Thinking",
+      "steps_one": "({{count}} step)",
+      "steps_other": "({{count}} steps)",
+      "hideDetails": "Hide details",
+      "showDetails": "Show details"
+    },
+    "labels": {
+      "classify": "Reading the recipe",
+      "preprocessor": "Gathering ingredients",
+      "orchestrator": "Planning the steps",
+      "workers": "Cooking",
+      "aggregator": "Mixing it together",
+      "synthesizer": "Serving it up"
+    },
+    "messages": {
+      "classify": {
+        "running": [
+          "Deciding whether to reuse the last batch or cook fresh",
+          "Checking if yesterday's prep is enough for this",
+          "Weighing a reheat against cooking from scratch",
+          "Seeing if we can work with what's already prepped"
+        ],
+        "complete": ["Decided on the best approach", "Figured out how to tackle this one", "Plan of attack chosen", "Sorted — moving on"],
+        "fallback": ["Couldn't reuse the last batch — cooking fresh instead", "Last batch wasn't there to reuse — starting from scratch", "Couldn't reheat the leftovers — firing up a fresh cook", "Reuse fell through, so we're cooking fresh"]
+      },
+      "preprocessor": {
+        "running": ["Gathering the ingredients...", "Rounding up ingredients...", "Pulling together what we need...", "Checking the pantry..."],
+        "complete": ["Ingredients ready", "Everything's prepped and on the counter", "Ingredients all lined up", "Pantry raided — we're set"]
+      },
+      "orchestrator": {
+        "running": ["Deciding what to make...", "Figuring out the plan...", "Sketching out the menu...", "Thinking through the steps..."],
+        "completeCount": ["{{n}} dishes planned", "Planned {{n}} dishes to cook", "Got {{n}} dishes lined up", "Menu's set: {{n}} dishes"],
+        "complete": ["Plan ready", "Menu's decided", "We know what we're making"]
+      },
+      "workers": {
+        "runningStart": ["Heating up the pans...", "Getting the stove ready...", "Warming up the kitchen...", "Firing up the burners..."],
+        "runningDish": ["Cooking dish {{n}}", "On dish {{n}} now", "Dish {{n}} is on the fire", "Working on dish {{n}}"],
+        "completeFull": ["{{ok}} dishes cooked · {{portions}} portions", "{{ok}} down, {{portions}} portions ready", "Cooked {{ok}} dishes — {{portions}} portions", "{{ok}} dishes done, {{portions}} portions to plate"],
+        "completeOk": ["{{ok}} dishes cooked", "{{ok}} dishes done", "Finished {{ok}} dishes"],
+        "complete": ["Done cooking", "That's everything on the stove", "Pans are off"]
+      },
+      "aggregator": {
+        "running": ["Combining everything...", "Bringing it all together...", "Stirring it all in...", "Merging the pots..."],
+        "completeCount": ["Combined into {{n}} portions", "Mixed down to {{n}} portions", "{{n}} portions ready to plate", "All in one bowl: {{n}} portions"],
+        "completeEmpty": ["Nothing to combine yet", "Empty pots — nothing to mix", "No portions to bring together"],
+        "complete": ["All mixed together", "Everything's combined", "One big pot now"]
+      },
+      "synthesizer": {
+        "running": ["Plating the final dish...", "Getting it on the plate...", "Finishing touches...", "Almost ready to serve..."],
+        "completeQuality": ["Dish is ready · {{q}}", "Served — {{q}}", "On the table · {{q}}", "Plated and ready: {{q}}"],
+        "complete": ["Dish is ready", "Plated and served", "It's on the table", "Dinner's served"]
+      },
+      "default": {
+        "running": ["Working...", "Still at it...", "Cooking along..."],
+        "complete": ["Working...", "Still at it...", "Cooking along..."]
+      }
+    },
+    "units": {
+      "ingredient_one": "{{count}} ingredient",
+      "ingredient_other": "{{count}} ingredients",
+      "portion_one": "{{count}} portion",
+      "portion_other": "{{count}} portions",
+      "dish_one": "{{count}} dish",
+      "dish_other": "{{count}} dishes",
+      "link_one": "{{count}} link",
+      "link_other": "{{count}} links"
+    },
+    "summary": {
+      "separator": " · ",
+      "dishListIntro": "Dishes:",
+      "dishItem": "• {{name}}",
+      "recipe": "Recipe: {{name}}",
+      "dishIssues_one": "{{count}} dish had issues",
+      "dishIssues_other": "{{count}} dishes had issues",
+      "portionsReviewed_one": "{{count}} portion reviewed",
+      "portionsReviewed_other": "{{count}} portions reviewed"
+    }
   }
 }

@@ -1,7 +1,8 @@
 import { Message, ThinkingStep } from "./index";
 import { MessageFloatingToolbar } from "./message-floating-toolbar";
+import { NODE_EMOJI, getCookingLabel, getCookingMessage, getCookingSummary } from "./cooking-thinking";
 import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2 } from "lucide-react";
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -12,8 +13,13 @@ interface ChatMessageProps {
 }
 
 const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
+  const { t } = useTranslation();
   const [isExpanded, setIsExpanded] = useState(false);
-  
+
+  const label = getCookingLabel(step, t);
+  const message = getCookingMessage(step, t);
+  const summary = getCookingSummary(step, t);
+
   const getStatusIcon = () => {
     switch (step.status) {
       case 'complete':
@@ -26,36 +32,27 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
     }
   };
 
-  const getNodeLabel = (stepName: string) => {
-    // Capitalize and format node names
-    const labels: Record<string, string> = {
-      preprocessor: "🔍 Preprocessor",
-      orchestrator: "🎯 Orchestrator",
-      workers: "⚙️  Workers",
-      synthesizer: "📝 Synthesizer",
-    };
-    return labels[stepName] || stepName;
-  };
-
   return (
     <div className="mb-1.5">
       <div className="flex items-center gap-2">
         {getStatusIcon()}
         <span className="text-xs text-zinc-700 dark:text-zinc-300 flex-1">
-          <strong>{getNodeLabel(step.step)}:</strong> {step.message}
+          <strong>{label ? `${NODE_EMOJI[step.step]} ${label}` : step.step}</strong>
+          <span className="text-zinc-500 dark:text-zinc-500"> — {message}</span>
         </span>
-        {step.details && (
+        {summary && (
           <button
             onClick={() => setIsExpanded(!isExpanded)}
             className="text-xs text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300"
+            aria-label={isExpanded ? t("cooking.header.hideDetails") : t("cooking.header.showDetails")}
           >
             {isExpanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
           </button>
         )}
       </div>
-      {isExpanded && step.details && (
-        <div className="mt-1 ml-5 p-2 bg-zinc-100 dark:bg-zinc-800 rounded text-xs font-mono text-zinc-600 dark:text-zinc-400 overflow-auto max-h-40">
-          <pre>{JSON.stringify(step.details, null, 2)}</pre>
+      {isExpanded && summary && (
+        <div className="mt-1 ml-5 p-2 bg-zinc-100 dark:bg-zinc-800 rounded text-xs text-zinc-600 dark:text-zinc-400 whitespace-pre-wrap">
+          {summary}
         </div>
       )}
     </div>
@@ -68,12 +65,18 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
   const [isThinkingExpanded, setIsThinkingExpanded] = useState(true); // Auto-expand for streaming
   const [isHovered, setIsHovered] = useState(false);
 
-  // Auto-collapse thinking block when the final answer arrives
-  useEffect(() => {
+  // Auto-collapse the thinking block once the real answer arrives. Adjusting
+  // state during render (storing the previous content) rather than in an
+  // effect avoids a cascading re-render, and leaves the user's manual
+  // expand/collapse untouched afterwards. See React's "adjust state when a
+  // prop changes" guidance.
+  const [prevContent, setPrevContent] = useState(message.content);
+  if (message.content !== prevContent) {
+    setPrevContent(message.content);
     if (message.content && message.content !== t("chat.processing")) {
       setIsThinkingExpanded(false);
     }
-  }, [message.content, t]);
+  }
 
   // Toolbar shows while the message is hovered and has real content. It renders
   // for both roles — the toolbar itself hides Evidence/Download for user
@@ -96,7 +99,7 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
           <Bot className="h-5 w-5 text-white" />
         </div>
       )}
-      
+
       <div className={`flex flex-col max-w-[70%] ${isUser ? "items-end" : "items-start"}`}>
         {/* Thinking logs - only show for assistant messages */}
         {!isUser && (message.thinking || (message.thinkingSteps && message.thinkingSteps.length > 0)) && (
@@ -110,10 +113,10 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
               ) : (
                 <ChevronDown className="h-3 w-3" />
               )}
-              <span className="font-medium">Thinking</span>
+              <span className="font-medium">{t("cooking.header.thinking")}</span>
               {message.thinkingSteps && message.thinkingSteps.length > 0 && (
                 <span className="text-zinc-500 dark:text-zinc-500">
-                  ({message.thinkingSteps.length} steps)
+                  {t("cooking.header.steps", { count: message.thinkingSteps.length })}
                 </span>
               )}
             </button>
@@ -134,7 +137,7 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
             )}
           </div>
         )}
-        
+
         <div className="relative">
           {/* Floating action toolbar — absolutely positioned above the bubble so
               revealing it on hover doesn't shift the message. Assistant turns get
