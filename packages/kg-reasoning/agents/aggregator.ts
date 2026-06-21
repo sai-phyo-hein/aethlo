@@ -681,6 +681,7 @@ export async function aggregateResults(
       const obj = r.object && typeof r.object === "object" ? r.object.name || "?" : "?";
       desc = `${subj} —[${pred}]→ ${obj}`;
     }
+    console.debug(`  [aggregate] score=${item.score.toFixed(3)}  ${desc}`);
   }
 
   const filepath = await writeAggregatedFile(

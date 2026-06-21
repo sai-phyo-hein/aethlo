@@ -1158,6 +1158,20 @@ export async function runMultiAgentWorkflow(params: {
             "\n⚠️  Follow-up detected but failed to fetch previous turn's content from S3 — " +
             "falling back to full pipeline"
         );
+
+        // Close out the classify decision in the UI as "couldn't reuse →
+        // fetch fresh", so the thinking block reads coherently. Without this,
+        // the classify step would still show its running "deciding…" line
+        // right as fresh retrieval (preprocessor/...) kicks off below.
+        // Marked complete to resolve the decision before preprocessor starts;
+        // details.outcome lets the frontend pick a fallback-specific message.
+        await params.streamCallback?.({
+            type: "node_complete",
+            node: "classify",
+            message: "Follow-up detected but couldn't reuse previous turn's content — fetching fresh",
+            details: { outcome: "fallback" },
+        });
+
         // Falls through to the normal path below — never block the
         // request on a fetch failure, just pay the retrieval cost again.
     }

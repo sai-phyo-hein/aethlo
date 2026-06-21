@@ -315,13 +315,6 @@ information to fill the gap.
 
 **Always respond in the same language as the user's original question, exactly as stated in the explicit language instruction given to you for this call.** Per-community summaries should already be in that language, but if any individual summary drifted into a different one, do not mirror it — the question's language always wins over a summary's.`;
 
-interface Strategy {
-  name?: string;
-  description?: string;
-  approach?: string;
-  [key: string]: any;
-}
-
 interface SynthesisResult {
   answer: string;
   userQuery: string;
