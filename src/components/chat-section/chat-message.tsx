@@ -62,20 +62,24 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
 export const ChatMessage = ({ message }: ChatMessageProps) => {
   const { t } = useTranslation();
   const isUser = message.role === "user";
-  const [isThinkingExpanded, setIsThinkingExpanded] = useState(true); // Auto-expand for streaming
   const [isHovered, setIsHovered] = useState(false);
 
-  // Auto-collapse the thinking block once the real answer arrives. Adjusting
-  // state during render (storing the previous content) rather than in an
-  // effect avoids a cascading re-render, and leaves the user's manual
-  // expand/collapse untouched afterwards. See React's "adjust state when a
-  // prop changes" guidance.
+  // Auto-collapse the thinking block once the real answer arrives — but stay
+  // manually toggleable afterwards. Two arrival paths to cover, both handled
+  // during render (no effect, so this stays off react-hooks/set-state-in-effect):
+  //   1. The `response` chunk rewrites the message id (adopting the backend's
+  //      chatTime as the DynamoDB range key), which REMOUNTS this component
+  //      with content already set to the answer → handled by the initial state.
+  //   2. The answer arrives without an id change (the error chunk, or a backend
+  //      that omits chatTime) → handled by the state-diff below.
+  // The diff only fires when content actually changes, so a manual
+  // expand/collapse after the fact is never overridden.
+  const isAnswered = !!message.content && message.content !== t("chat.processing");
+  const [isThinkingExpanded, setIsThinkingExpanded] = useState(() => !isAnswered);
   const [prevContent, setPrevContent] = useState(message.content);
   if (message.content !== prevContent) {
     setPrevContent(message.content);
-    if (message.content && message.content !== t("chat.processing")) {
-      setIsThinkingExpanded(false);
-    }
+    if (isAnswered) setIsThinkingExpanded(false);
   }
 
   // Toolbar shows while the message is hovered and has real content. It renders
