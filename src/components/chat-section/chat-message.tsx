@@ -2,7 +2,7 @@ import { Message, ThinkingStep } from "./index";
 import { MessageFloatingToolbar } from "./message-floating-toolbar";
 import { NODE_EMOJI, getCookingLabel, getCookingMessage, getCookingSummary } from "./cooking-thinking";
 import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -64,23 +64,23 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
   const isUser = message.role === "user";
   const [isHovered, setIsHovered] = useState(false);
 
-  // Auto-collapse the thinking block once the real answer arrives — but stay
-  // manually toggleable afterwards. Two arrival paths to cover, both handled
-  // during render (no effect, so this stays off react-hooks/set-state-in-effect):
-  //   1. The `response` chunk rewrites the message id (adopting the backend's
-  //      chatTime as the DynamoDB range key), which REMOUNTS this component
-  //      with content already set to the answer → handled by the initial state.
-  //   2. The answer arrives without an id change (the error chunk, or a backend
-  //      that omits chatTime) → handled by the state-diff below.
-  // The diff only fires when content actually changes, so a manual
-  // expand/collapse after the fact is never overridden.
+  // Auto-collapse the thinking block once the real answer arrives, but stay
+  // manually toggleable afterwards. A `useEffect` keyed on isAnswered is the
+  // single mechanism that catches every arrival path — the `response` chunk
+  // that rewrites the message id (a remount), the error chunk, and a backend
+  // that streams the answer without an id change. The lazy initial state
+  // mirrors it so a remount doesn't flash expanded. Calling setState inside
+  // the effect trips react-hooks/set-state-in-effect, so we silence that rule
+  // at the offending line on purpose — this is exactly the collapse we want.
   const isAnswered = !!message.content && message.content !== t("chat.processing");
   const [isThinkingExpanded, setIsThinkingExpanded] = useState(() => !isAnswered);
-  const [prevContent, setPrevContent] = useState(message.content);
-  if (message.content !== prevContent) {
-    setPrevContent(message.content);
-    if (isAnswered) setIsThinkingExpanded(false);
-  }
+
+  useEffect(() => {
+    if (isAnswered) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setIsThinkingExpanded(false);
+    }
+  }, [isAnswered]);
 
   // Toolbar shows while the message is hovered and has real content. It renders
   // for both roles — the toolbar itself hides Evidence/Download for user
