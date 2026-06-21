@@ -55,22 +55,28 @@ function pick(
   );
 }
 
-// Fetch a message pool (a JSON array) from the `cooking.messages` namespace. Pools are
-// fetched raw (returnObjects) WITHOUT interpolation vars, so `{{n}}`/`{{ok}}`/… tokens
-// survive intact — `pick` interpolates only the selected variant afterwards. Guard
-// against a missing key (which returns the key path as a string) by falling back to an
-// empty pool, which `pick` turns into "".
-function pool(t: TFunction, key: string): readonly string[] {
-  const found = t(`cooking.messages.${key}`, { returnObjects: true });
+// Fetch an option pool (a JSON array) from the `cooking` namespace — shared by the
+// per-state message pools (cooking.messages.*) and the per-node label pools
+// (cooking.labels.*). Pools are fetched raw (returnObjects) WITHOUT interpolation
+// vars, so `{{n}}`/`{{ok}}`/… tokens survive intact — `pick` interpolates only the
+// selected variant afterwards. Guard against a missing key (which returns the key
+// path as a string) by falling back to an empty pool, which `pick` turns into "".
+function pool(t: TFunction, path: string): readonly string[] {
+  const found = t(`cooking.${path}`, { returnObjects: true });
   return Array.isArray(found) ? (found as readonly string[]) : [];
 }
 
 // Label for a node (e.g. "Reading the recipe"), or null for an unknown node so the
 // caller can fall back to the raw step name. Emoji is looked up separately via
-// NODE_EMOJI by the caller.
+// NODE_EMOJI by the caller. Like the message pools, labels are a JSON array and one
+// variant is picked per step (seeded off node + timestamp), so a step keeps its label
+// across re-renders and the running → complete mutation. Falls back to the raw step
+// name if the label pool is ever missing.
 export function getCookingLabel(step: ThinkingStep, t: TFunction): string | null {
   if (!(step.step in NODE_EMOJI)) return null;
-  return t(`cooking.labels.${step.step}`);
+  const seed = `${step.step}|${step.timestamp.toISOString()}`;
+  const found = pool(t, `labels.${step.step}`);
+  return found.length ? pick(found, seed) : step.step;
 }
 
 export function getCookingMessage(step: ThinkingStep, t: TFunction): string {
@@ -83,21 +89,21 @@ export function getCookingMessage(step: ThinkingStep, t: TFunction): string {
       // classify is the decision step (reuse vs. fresh). When the reuse fetch fails,
       // the backend marks it complete with details.outcome = "fallback" — surface that
       // specifically; otherwise it's a neutral decision.
-      if (d.outcome === "fallback") return pick(pool(t, "classify.fallback"), seed);
-      return pick(done ? pool(t, "classify.complete") : pool(t, "classify.running"), seed);
+      if (d.outcome === "fallback") return pick(pool(t, "messages.classify.fallback"), seed);
+      return pick(done ? pool(t, "messages.classify.complete") : pool(t, "messages.classify.running"), seed);
     }
 
     case "preprocessor":
-      return pick(done ? pool(t, "preprocessor.complete") : pool(t, "preprocessor.running"), seed);
+      return pick(done ? pool(t, "messages.preprocessor.complete") : pool(t, "messages.preprocessor.running"), seed);
 
     case "orchestrator": {
       const dishes = Array.isArray(d.strategies) ? d.strategies.length : undefined;
       if (done) {
         return typeof dishes === "number"
-          ? pick(pool(t, "orchestrator.completeCount"), seed, { n: dishes })
-          : pick(pool(t, "orchestrator.complete"), seed);
+          ? pick(pool(t, "messages.orchestrator.completeCount"), seed, { n: dishes })
+          : pick(pool(t, "messages.orchestrator.complete"), seed);
       }
-      return pick(pool(t, "orchestrator.running"), seed);
+      return pick(pool(t, "messages.orchestrator.running"), seed);
     }
 
     case "workers": {
@@ -105,37 +111,37 @@ export function getCookingMessage(step: ThinkingStep, t: TFunction): string {
         const ok = typeof d.successful === "number" ? d.successful : undefined;
         const portions = typeof d.totalResults === "number" ? d.totalResults : undefined;
         if (typeof ok === "number" && typeof portions === "number")
-          return pick(pool(t, "workers.completeFull"), seed, { ok, portions });
-        if (typeof ok === "number") return pick(pool(t, "workers.completeOk"), seed, { ok });
-        return pick(pool(t, "workers.complete"), seed);
+          return pick(pool(t, "messages.workers.completeFull"), seed, { ok, portions });
+        if (typeof ok === "number") return pick(pool(t, "messages.workers.completeOk"), seed, { ok });
+        return pick(pool(t, "messages.workers.complete"), seed);
       }
       return typeof d.workerIndex === "number"
-        ? pick(pool(t, "workers.runningDish"), seed, { n: d.workerIndex })
-        : pick(pool(t, "workers.runningStart"), seed);
+        ? pick(pool(t, "messages.workers.runningDish"), seed, { n: d.workerIndex })
+        : pick(pool(t, "messages.workers.runningStart"), seed);
     }
 
     case "aggregator": {
       if (done) {
         if (typeof d.resultCount === "number") {
           return d.resultCount === 0
-            ? pick(pool(t, "aggregator.completeEmpty"), seed)
-            : pick(pool(t, "aggregator.completeCount"), seed, { n: d.resultCount });
+            ? pick(pool(t, "messages.aggregator.completeEmpty"), seed)
+            : pick(pool(t, "messages.aggregator.completeCount"), seed, { n: d.resultCount });
         }
-        return pick(pool(t, "aggregator.complete"), seed);
+        return pick(pool(t, "messages.aggregator.complete"), seed);
       }
-      return pick(pool(t, "aggregator.running"), seed);
+      return pick(pool(t, "messages.aggregator.running"), seed);
     }
 
     case "synthesizer":
       if (done) {
         return typeof d.quality === "string" && d.quality
-          ? pick(pool(t, "synthesizer.completeQuality"), seed, { q: d.quality })
-          : pick(pool(t, "synthesizer.complete"), seed);
+          ? pick(pool(t, "messages.synthesizer.completeQuality"), seed, { q: d.quality })
+          : pick(pool(t, "messages.synthesizer.complete"), seed);
       }
-      return pick(pool(t, "synthesizer.running"), seed);
+      return pick(pool(t, "messages.synthesizer.running"), seed);
 
     default:
-      return step.message || pick(done ? pool(t, "default.complete") : pool(t, "default.running"), seed);
+      return step.message || pick(done ? pool(t, "messages.default.complete") : pool(t, "messages.default.running"), seed);
   }
 }
 

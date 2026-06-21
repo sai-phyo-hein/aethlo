@@ -37,12 +37,12 @@
       "showDetails": "Show details"
     },
     "labels": {
-      "classify": "Reading the recipe",
-      "preprocessor": "Gathering ingredients",
-      "orchestrator": "Planning the steps",
-      "workers": "Cooking",
-      "aggregator": "Mixing it together",
-      "synthesizer": "Serving it up"
+      "classify": ["Reading the recipe", "Checking the recipe", "Looking over the recipe", "Reviewing the recipe"],
+      "preprocessor": ["Gathering ingredients", "Prepping ingredients", "Laying out ingredients", "Getting things ready"],
+      "orchestrator": ["Planning the steps", "Mapping out the steps", "Laying out the plan", "Sketching the order"],
+      "workers": ["Cooking", "At the stove", "Working the pans", "Firing the burners"],
+      "aggregator": ["Mixing it together", "Bringing it together", "Combining the pots", "Stirring it in"],
+      "synthesizer": ["Serving it up", "Plating it up", "Finishing the dish", "Bringing it to the table"]
     },
     "messages": {
       "classify": {
