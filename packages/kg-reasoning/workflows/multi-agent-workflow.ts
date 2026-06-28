@@ -152,6 +152,10 @@ interface ClassifyAndExpandResult {
     isFollowupQuery: boolean;
     /** Only set when isFollowupQuery is true AND the most recent turn actually has reusable content. */
     reusableAggregatedS3Path?: string;
+    /** When true, the query is too ambiguous to retrieve usefully — ask the user instead. */
+    needsClarification?: boolean;
+    /** The clarifying question to surface to the user when needsClarification is true. */
+    clarificationQuestion?: string;
 }
 
 /**
@@ -213,7 +217,13 @@ async function classifyAndExpandNode(
         const response = await llm.invoke(messages);
         const raw = (response.content as string) || "";
 
-        let parsed: { expanded_query?: string; reasoning?: string; is_followup?: boolean } | null = null;
+        let parsed: {
+            expanded_query?: string;
+            reasoning?: string;
+            is_followup?: boolean;
+            needs_clarification?: boolean;
+            clarification_question?: string;
+        } | null = null;
         const fenceMatch = raw.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
         const jsonText = fenceMatch ? fenceMatch[1] : raw.trim();
         try {
@@ -224,6 +234,8 @@ async function classifyAndExpandNode(
 
         const isFollowupQuery = !!parsed?.is_followup;
         const expandedQuery = parsed?.expanded_query || "";
+        const needsClarification = !!parsed?.needs_clarification;
+        const clarificationQuestion = parsed?.clarification_question || "";
 
         // Only offer a reusable path if the model says this IS a
         // follow-up AND the most recent turn genuinely has one on
@@ -234,14 +246,11 @@ async function classifyAndExpandNode(
         const reusableAggregatedS3Path =
             isFollowupQuery && mostRecentTurn.aggregatedS3Path ? mostRecentTurn.aggregatedS3Path : undefined;
 
-        // Logged at full length (not truncated) specifically so the
-        // high-bar "is this REALLY already 100% answered" judgment is
-        // auditable after the fact — given how costly a wrong true is
-        // (an ungrounded answer presented as fully grounded), being able
-        // to see exactly why the model said true matters more here than
-        // keeping logs terse.
+        if (needsClarification) {
+            console.log(`[ClassifyAndExpand] Clarification needed: "${clarificationQuestion}"`);
+        }
 
-        return { expandedQuery, isFollowupQuery, reusableAggregatedS3Path };
+        return { expandedQuery, isFollowupQuery, reusableAggregatedS3Path, needsClarification, clarificationQuestion };
     } catch (error) {
         // Non-fatal — any failure here just means "treat as a new
         // question, run the full pipeline", never a thrown error that
@@ -1100,6 +1109,29 @@ export async function runMultiAgentWorkflow(params: {
         llmModelPreprocessor
     );
     state = { ...state, isFollowupQuery: classifyResult.isFollowupQuery };
+
+    // ---- Clarification path: query too ambiguous to retrieve usefully —
+    // skip the entire pipeline and stream a clarifying question directly.
+    if (classifyResult.needsClarification && classifyResult.clarificationQuestion) {
+        await params.streamCallback?.({
+            type: "node_complete",
+            node: "classify",
+            message: "Clarification needed before searching",
+            details: { outcome: "clarification" },
+        });
+
+        state = {
+            ...state,
+            finalAnswer: classifyResult.clarificationQuestion,
+            synthesisQuality: "clarification",
+            currentStep: "complete",
+            status: "success",
+            completedAt: new Date().toISOString(),
+        };
+
+        console.log(`[Workflow] Clarification route — skipping pipeline. Question: "${classifyResult.clarificationQuestion}"`);
+        return state;
+    }
 
     // ---- Skip-retrieval path: follow-up question AND a reusable
     // previous-turn aggregated file actually exists. Bypass preprocessor/

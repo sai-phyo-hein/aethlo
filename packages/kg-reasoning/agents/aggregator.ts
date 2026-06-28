@@ -70,6 +70,9 @@
 import { getManager as getMdManager } from "./tools/markdown-tools";
 
 const RESULT_BLOCK_RE = /### Result \d+\s*\n```json\s*\n([\s\S]*?)\n```/g;
+// Matches the <!-- CHUNK_START: {id} community: {cid} --> ... <!-- CHUNK_END: {id} -->
+// sections written by worker.ts's writeQueryResults when it fetches chunk texts from S3.
+const CHUNK_TEXT_RE = /<!-- CHUNK_START: (\S+) community: (\S*) -->\n([\s\S]*?)\n<!-- CHUNK_END: \1 -->/g;
 const WORD_RE = /[a-zA-Z0-9ก-๙]+/gu;
 
 // Community/location tokens that appear in every result's community_id and
@@ -82,11 +85,13 @@ const NOISE_TOKENS = new Set([
   "6", "7", "8", "9", "10", "community", "ชุมชน",
 ]);
 
-// Per-community relationship cap — without this, a single community with
-// 100+ matches (real observed volumes) could dominate the file even after
-// the global maxResults cap, since that cap operates across all
-// communities combined, not per community.
-const MAX_RELATIONSHIPS_PER_COMMUNITY = 50;
+// Per-community relationship window — total rendered lines across all
+// subjects in one community section. The stratifyResults function selects
+// the top TOP_SUBJECTS_PER_COMMUNITY subjects by result count and
+// distributes this window proportionally among them, so no single
+// hub entity can crowd out others while still respecting a hard total cap.
+const RELATIONSHIP_WINDOW = 50;
+const TOP_SUBJECTS_PER_COMMUNITY = 5;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -427,6 +432,37 @@ async function extractResultsFromFile(filepath: string): Promise<any[]> {
 }
 
 /**
+ * Parse the <!-- CHUNK_START/END --> blocks written by worker.ts out of one
+ * worker markdown file. Returns a map of chunk_id -> {community_id, text}
+ * that the aggregator merges into the chunkTexts dict before rendering, so
+ * worker-discovered chunks (from Neo4j edge chunk_id properties) are
+ * available for the relevant-content section even when the preprocessor's
+ * Qdrant evidence search didn't surface them.
+ */
+async function extractChunkTextsFromFile(
+  filepath: string
+): Promise<Record<string, ChunkTextEntry>> {
+  const fs = await import("fs/promises");
+  let fileContent: string;
+  try {
+    fileContent = await fs.readFile(filepath, "utf-8");
+  } catch {
+    return {};
+  }
+
+  const out: Record<string, ChunkTextEntry> = {};
+  for (const match of fileContent.matchAll(CHUNK_TEXT_RE)) {
+    const chunkId = match[1];
+    const communityId = match[2] || null;
+    const text = match[3].trim();
+    if (chunkId && text) {
+      out[chunkId] = { community_id: communityId, text };
+    }
+  }
+  return out;
+}
+
+/**
  * Every community_id a result belongs to.
  *
  * Triples (from graph_hop/community_explore) carry a single community_id
@@ -449,46 +485,6 @@ function resultCommunityIds(result: any): string[] {
 // Rendering
 // ---------------------------------------------------------------------------
 
-/**
- * Render one triple as: subject -> (predicate) -> object | attr | causal | temporal
- *
- * Extra relationship properties (attribute, causal link/weight, temporal
- * link — whatever markdown-tools' slimRelProperties actually found on that
- * edge) are appended after the triple, pipe-separated, in whatever order
- * their property keys appeared — there is no fixed schema for which
- * properties exist, since edges carry them inconsistently.
- *
- * Returns null for non-triple results (paths) — those are rendered
- * separately by renderPathLine.
- */
-function renderRelationshipLine(result: any): string | null {
-  if (!result || typeof result !== "object") return null;
-  if (!("subject" in result && "predicate" in result && "object" in result)) return null;
-
-  const subj = result.subject;
-  const obj = result.object;
-  const pred = result.predicate;
-
-  if (!subj || typeof subj !== "object") return null;
-  if (!obj || typeof obj !== "object") return null;
-  if (typeof pred !== "string" || !pred.trim()) return null;
-
-  const subjName = typeof subj.name === "string" && subj.name.trim() ? subj.name : null;
-  const objName = typeof obj.name === "string" && obj.name.trim() ? obj.name : null;
-  if (!subjName || !objName) return null;
-
-  let line = `${subjName} -> (${pred}) -> ${objName}`;
-
-  const properties = result.properties;
-  if (properties && typeof properties === "object") {
-    const extra = Object.entries(properties)
-      .filter(([, v]) => v !== null && v !== undefined)
-      .map(([k, v]) => `${k}: ${v}`);
-    if (extra.length) line += " | " + extra.join(" | ");
-  }
-
-  return line;
-}
 
 /**
  * Render a path chain as a single relationship-style line.
@@ -714,6 +710,14 @@ export async function aggregateResults(
 
   const seen: Record<string, ScoredItem> = {};
 
+  // Merged chunk texts: start from the preprocessor's pre-fetched set, then
+  // layer in any worker-fetched chunks (from Neo4j edge chunk_id properties)
+  // found in the markdown files. Worker chunks that the preprocessor already
+  // fetched are skipped (preprocessor version kept — same content, no need
+  // to overwrite). This gives the aggregator the full picture: Qdrant-scored
+  // evidence chunks AND graph-traversal-discovered chunks.
+  const mergedChunkTexts: Record<string, ChunkTextEntry> = { ...chunkTexts };
+
   for (const filepath of markdownFiles) {
     const results = await extractResultsFromFile(filepath);
     for (const result of results) {
@@ -723,6 +727,15 @@ export async function aggregateResults(
       const existing = seen[key];
       if (!existing || score > existing.score) {
         seen[key] = { result, score };
+      }
+    }
+
+    // Merge worker-fetched chunk texts — skips ids already in mergedChunkTexts
+    // so the preprocessor's Qdrant-scored version is never overwritten.
+    const workerChunks = await extractChunkTextsFromFile(filepath);
+    for (const [id, entry] of Object.entries(workerChunks)) {
+      if (!(id in mergedChunkTexts)) {
+        mergedChunkTexts[id] = entry;
       }
     }
   }
@@ -735,7 +748,7 @@ export async function aggregateResults(
   const ranked = seenValues.sort((a, b) => b.score - a.score).slice(0, maxResults);
 
   const filepath = await writeAggregatedFile(
-    ranked, userQuery, entityDetails, predicateDetails, chunkTexts, communityLabels
+    ranked, userQuery, entityDetails, predicateDetails, mergedChunkTexts, communityLabels
   );
   return { filepath, result_count: ranked.length };
 }
@@ -763,10 +776,10 @@ export async function aggregateResults(
  * This pass removes those rendered duplicates so the synthesizer never sees
  * the same triple written twice in the markdown.
  *
- * Operates on the already-rendered strings (after renderRelationshipLine /
- * renderPathLine), not on the raw result objects, so it catches collisions
- * across result shapes (a triple and a 1-hop path that happen to describe
- * the same edge both render to "A -> (pred) -> B").
+ * Operates on the already-rendered strings (after renderGroupedRelationships),
+ * not on the raw result objects, so it catches collisions across result shapes
+ * (a triple and a 1-hop path that happen to describe the same edge both
+ * render to "A -> (pred) -> B").
  */
 function deduplicateRelationshipLines(lines: string[]): string[] {
   const seen = new Set<string>();
@@ -777,6 +790,172 @@ function deduplicateRelationshipLines(lines: string[]): string[] {
     seen.add(trimmed);
     return true;
   });
+}
+
+/**
+ * Select results for one community using stratified sampling:
+ *   1. Separate triples (have a subject) from paths/other (no subject to group on).
+ *   2. Among triples, count results per subject name and keep the top
+ *      TOP_SUBJECTS_PER_COMMUNITY subjects by count.
+ *   3. Allocate RELATIONSHIP_WINDOW slots proportionally across those subjects
+ *      (rounding down, remainder given to the highest-count subject so the
+ *      window is always fully used).
+ *   4. Paths are included after triples up to any remaining window space,
+ *      since they have no subject anchor and can't be grouped.
+ *
+ * Returns the selected results in subject-grouped order (all results for
+ * subject A, then subject B, …) so renderGroupedRelationships can render
+ * them as a tree without a second grouping pass.
+ */
+function stratifyResults(results: any[]): any[] {
+  const triples: any[] = [];
+  const nonTriples: any[] = [];
+
+  for (const r of results) {
+    const subjName = r?.subject?.name;
+    if (typeof subjName === "string" && subjName.trim()) {
+      triples.push(r);
+    } else {
+      nonTriples.push(r);
+    }
+  }
+
+  // Count results per subject (preserving first-seen rank order for ties).
+  const countBySubj: Map<string, number> = new Map();
+  for (const r of triples) {
+    const name = r.subject.name as string;
+    countBySubj.set(name, (countBySubj.get(name) ?? 0) + 1);
+  }
+
+  // Top N subjects by count, preserving rank order within ties by keeping
+  // Map insertion order (triples are already score-sorted from the ranker).
+  const topSubjects = [...countBySubj.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, TOP_SUBJECTS_PER_COMMUNITY)
+    .map(([name]) => name);
+
+  const topSet = new Set(topSubjects);
+  const totalTopCount = topSubjects.reduce((s, n) => s + (countBySubj.get(n) ?? 0), 0);
+
+  // Proportional slot allocation — floor each, give remainder to the largest.
+  const rawSlots = topSubjects.map((name) => {
+    const c = countBySubj.get(name) ?? 0;
+    return Math.floor((c / Math.max(totalTopCount, 1)) * RELATIONSHIP_WINDOW);
+  });
+  const allocated = rawSlots.reduce((s, v) => s + v, 0);
+  const remainder = RELATIONSHIP_WINDOW - allocated;
+  if (rawSlots.length > 0) rawSlots[0] += remainder; // give remainder to highest-count subject
+
+  const slotBySubj: Map<string, number> = new Map(
+    topSubjects.map((name, i) => [name, rawSlots[i]])
+  );
+
+  // Pick results subject by subject in top-subject order, up to each slot.
+  const usedBySubj: Map<string, number> = new Map();
+  const selected: any[] = [];
+
+  // First pass: triples for top subjects.
+  for (const r of triples) {
+    const name = r.subject.name as string;
+    if (!topSet.has(name)) continue;
+    const used = usedBySubj.get(name) ?? 0;
+    const slot = slotBySubj.get(name) ?? 0;
+    if (used < slot) {
+      selected.push(r);
+      usedBySubj.set(name, used + 1);
+    }
+  }
+
+  // Second pass: paths/non-triples, up to remaining window space.
+  const remaining = RELATIONSHIP_WINDOW - selected.length;
+  for (const r of nonTriples.slice(0, remaining)) selected.push(r);
+
+  return selected;
+}
+
+/**
+ * Render an edge line WITHOUT the subject prefix — used inside a subject
+ * group where the subject heading already names the anchor.
+ *
+ *   "  -> (predicate) -> objectName | attr: val"
+ *
+ * Returns null if the result isn't a triple (paths are rendered separately
+ * via renderPathLine).
+ */
+function renderEdgeLine(result: any): string | null {
+  if (!result || typeof result !== "object") return null;
+  if (!("subject" in result && "predicate" in result && "object" in result)) return null;
+
+  const obj = result.object;
+  const pred = result.predicate;
+  if (!obj || typeof obj !== "object") return null;
+  if (typeof pred !== "string" || !pred.trim()) return null;
+
+  const objName = typeof obj.name === "string" && obj.name.trim() ? obj.name : null;
+  if (!objName) return null;
+
+  let line = `  -> (${pred}) -> ${objName}`;
+
+  const properties = result.properties;
+  if (properties && typeof properties === "object") {
+    const extra = Object.entries(properties)
+      .filter(([, v]) => v !== null && v !== undefined)
+      .map(([k, v]) => `${k}: ${v}`);
+    if (extra.length) line += " | " + extra.join(" | ");
+  }
+
+  return line;
+}
+
+/**
+ * Render the stratified results as a grouped tree.
+ *
+ * Triples are grouped by subject name — the subject is printed once as a
+ * heading and each outgoing edge is indented beneath it:
+ *
+ *   SubjectName
+ *     -> (predicate) -> ObjectName | attr: val
+ *     -> (predicate2) -> ObjectName2
+ *
+ * Paths (no single subject) are rendered flat after the grouped triples,
+ * prefixed with a blank line for visual separation.
+ *
+ * Deduplication (deduplicateRelationshipLines) is applied to the full set
+ * of rendered lines before returning, so cross-worker duplicate edges are
+ * removed regardless of which subject group they fall into.
+ */
+function renderGroupedRelationships(results: any[]): string[] {
+  const groupedLines: string[] = [];
+  const pathLines: string[] = [];
+
+  // Group triples by subject name, preserving order.
+  const bySubject: Map<string, string[]> = new Map();
+  for (const result of results) {
+    const edgeLine = renderEdgeLine(result);
+    if (edgeLine !== null) {
+      const subjName = (result.subject?.name as string) || "?";
+      if (!bySubject.has(subjName)) bySubject.set(subjName, []);
+      bySubject.get(subjName)!.push(edgeLine);
+    } else {
+      const pathLine = renderPathLine(result);
+      if (pathLine) pathLines.push(pathLine);
+    }
+  }
+
+  // Render each subject group.
+  for (const [subjName, edges] of bySubject) {
+    groupedLines.push(subjName);
+    for (const edge of edges) groupedLines.push(edge);
+    groupedLines.push(""); // blank line between groups
+  }
+
+  // Render paths after triples.
+  if (pathLines.length) {
+    if (groupedLines.length) groupedLines.push(""); // separator before paths
+    for (const p of pathLines) groupedLines.push(p);
+  }
+
+  return deduplicateRelationshipLines(groupedLines);
 }
 
 async function writeAggregatedFile(
@@ -815,10 +994,9 @@ async function writeAggregatedFile(
   lines.push(`# Aggregated results for: ${userQuery}\n`);
 
   for (const cid of communityOrder) {
-    let results = byCommunity[cid];
-    if (results.length > MAX_RELATIONSHIPS_PER_COMMUNITY) {
-      results = results.slice(0, MAX_RELATIONSHIPS_PER_COMMUNITY);
-    }
+    // Stratified selection: top TOP_SUBJECTS_PER_COMMUNITY subjects,
+    // proportionally allocated within RELATIONSHIP_WINDOW slots.
+    const results = stratifyResults(byCommunity[cid]);
 
     // Explicit, unambiguous boundary markers (not just the "# {cid}"
     // heading) — let callers like synthesizer.ts split sections reliably
@@ -838,13 +1016,8 @@ async function writeAggregatedFile(
     const canonicalLinkLinesAcc: string[] = [];
     const seenCanonicalPairs = new Set<string>();
 
-    const relLines: string[] = [];
-    for (const result of results) {
-      let relLine = renderRelationshipLine(result);
-      if (relLine === null) relLine = renderPathLine(result);
-      if (relLine) relLines.push(relLine);
-    }
-    for (const line of deduplicateRelationshipLines(relLines)) lines.push(line);
+    // Grouped tree render: subjects as headings, edges indented beneath.
+    for (const line of renderGroupedRelationships(results)) lines.push(line);
 
     for (const result of results) {
       for (const linkLine of canonicalLinkLines(result, entityDetails, predicateDetails)) {
@@ -863,25 +1036,59 @@ async function writeAggregatedFile(
     lines.push("");
     lines.push("## relevant content (references for relationships)\n");
 
-    const communityChunks = Object.values(chunkTexts).filter(
-      (info) => info.community_id === cid && info.text
+    // Build a relationship-aware chunk ordering:
+    // 1. Collect chunk_ids referenced by the rendered relationships, count
+    //    frequency (a chunk backing more relationships is more central).
+    // 2. Prepend those high-count chunks first, then append any remaining
+    //    preprocessor chunks not already covered, all within charBudget.
+    //    This ensures the chunk text section actually backs what was rendered
+    //    above, rather than just reflecting Qdrant's top-scored evidence.
+    const chunkCountMap: Map<string, number> = new Map();
+    for (const result of results) {
+      for (const cid2 of resultChunkIds(result)) {
+        chunkCountMap.set(cid2, (chunkCountMap.get(cid2) ?? 0) + 1);
+      }
+    }
+
+    // Chunks from rendered relationships, sorted by reference count desc.
+    const relationshipChunkIds = [...chunkCountMap.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([id]) => id);
+
+    // All preprocessor-fetched chunks for this community (keyed by chunk_id).
+    const communityChunkMap: Map<string, ChunkTextEntry> = new Map(
+      Object.entries(chunkTexts).filter(([, info]) => info.community_id === cid && info.text)
     );
-    if (communityChunks.length) {
-      // Backstop char cap per community — the preprocessor already caps
-      // chunk COUNT per community, but a handful of unusually long chunks
-      // could still blow past a reasonable context budget. Add chunks in
-      // order until the cap is hit; truncate only the chunk that crosses
-      // the boundary, so earlier chunks are never cut mid-sentence just
-      // because a later chunk happened to be long.
+
+    // Ordered chunk list: relationship-referenced first (if available in
+    // chunkTexts), then remaining preprocessor chunks not already included.
+    const seenChunkIds = new Set<string>();
+    const orderedChunks: ChunkTextEntry[] = [];
+
+    for (const id of relationshipChunkIds) {
+      const entry = communityChunkMap.get(id);
+      if (entry && !seenChunkIds.has(id)) {
+        orderedChunks.push(entry);
+        seenChunkIds.add(id);
+      }
+    }
+    for (const [id, entry] of communityChunkMap) {
+      if (!seenChunkIds.has(id)) {
+        orderedChunks.push(entry);
+        seenChunkIds.add(id);
+      }
+    }
+
+    if (orderedChunks.length) {
       const charBudget = 8000;
       let usedChars = 0;
-      for (let idx = 0; idx < communityChunks.length; idx++) {
+      for (let idx = 0; idx < orderedChunks.length; idx++) {
         if (usedChars >= charBudget) {
-          const remainingCount = communityChunks.length - idx;
+          const remainingCount = orderedChunks.length - idx;
           lines.push(`*[${remainingCount} more chunk(s) omitted — community content cap reached]*`);
           break;
         }
-        let text = communityChunks[idx].text || "";
+        let text = orderedChunks[idx].text || "";
         const remainingBudget = charBudget - usedChars;
         if (text.length > remainingBudget) {
           text = text.substring(0, remainingBudget) + "\n\n[truncated — community content cap reached]";

@@ -71,6 +71,7 @@
 
 import { _getManager as _getNeo4jManager } from "./tools/neo4j-tools";
 import { MarkdownToolsManager } from "./tools/markdown-tools";
+import { fetchS3Chunks, ChunkRef } from "./tools/chunk-tools";
 
 type QueryParams = { [key: string]: any };
 
@@ -86,6 +87,73 @@ interface ExecResult {
 function getMarkdownManager(requestId?: string): MarkdownToolsManager {
   const basePath = requestId ? `/tmp/${requestId}/query_results` : "/tmp/query_results";
   return new MarkdownToolsManager(basePath);
+}
+
+/**
+ * Fetch S3 chunk texts for all unique chunk_ids found on a set of Neo4j
+ * results. Each result carries chunk_id + community_id directly on the
+ * slimmed row (set by markdown-tools.ts's slimResult/slimPath). Deduplication
+ * is handled by fetchS3Chunks internally. Best-effort: any per-chunk fetch
+ * failure produces an error entry in the text field, never throws.
+ *
+ * Returns a map of chunk_id -> {community_id, text} ready to pass directly
+ * to writeQueryResults's chunkTexts parameter.
+ */
+async function fetchChunkTexts(
+  results: { [key: string]: any }[]
+): Promise<{ [chunkId: string]: { community_id: string | null; text: string } }> {
+  // Collect (community_id, chunk_id) pairs from every result row.
+  // Triples carry chunk_id + community_id at the top level.
+  // Paths carry chunk_ids[] + community_ids[] inside the unwrapped chain.
+  const refs: ChunkRef[] = [];
+  const communityById: Map<string, string> = new Map();
+
+  for (const row of results) {
+    // Triple shape
+    if (row.chunk_id !== undefined && row.chunk_id !== null && row.chunk_id !== "") {
+      const chunkId = Number(row.chunk_id);
+      const communityId = row.community_id ?? null;
+      if (Number.isInteger(chunkId) && communityId) {
+        refs.push({ community_id: communityId, chunk_id: chunkId });
+        communityById.set(String(chunkId), communityId);
+      }
+    }
+    // Path shape — chunk_ids list inside the path wrapper
+    const pathData = row.p ?? row.path ?? null;
+    if (pathData && Array.isArray(pathData.chunk_ids) && Array.isArray(pathData.community_ids)) {
+      const cids: string[] = pathData.community_ids.filter(Boolean);
+      for (const rawId of pathData.chunk_ids) {
+        if (rawId === undefined || rawId === null || rawId === "") continue;
+        const chunkId = Number(rawId);
+        if (!Number.isInteger(chunkId)) continue;
+        const communityId = cids[0] ?? null; // path may span communities; use first
+        if (communityId) {
+          refs.push({ community_id: communityId, chunk_id: chunkId });
+          communityById.set(String(chunkId), communityId);
+        }
+      }
+    }
+  }
+
+  if (!refs.length) return {};
+
+  let fetched: any[];
+  try {
+    fetched = await fetchS3Chunks(refs);
+  } catch {
+    return {};
+  }
+
+  const out: { [chunkId: string]: { community_id: string | null; text: string } } = {};
+  for (const entry of fetched) {
+    if (!("community_id" in entry)) continue; // batch-level error sentinel
+    const key = String(entry.chunk_id);
+    out[key] = {
+      community_id: entry.community_id ?? communityById.get(key) ?? null,
+      text: entry.text || "",
+    };
+  }
+  return out;
 }
 
 /**
@@ -169,7 +237,8 @@ LIMIT ${limit}`;
   }
 
   const results = await neo.executeCypherQuery(cypher, params, limit);
-  const filepath = await md.writeQueryResults(strategyName, cypher, results);
+  const chunkTexts = await fetchChunkTexts(results);
+  const filepath = await md.writeQueryResults(strategyName, cypher, results, undefined, chunkTexts);
   return { filepath, resultCount: results.length };
 }
 
@@ -217,7 +286,8 @@ RETURN p
 LIMIT ${limit}`;
 
   const results = await neo.executeCypherQuery(cypher, params, limit);
-  const filepath = await md.writeQueryResults(strategyName, cypher, results);
+  const chunkTexts = await fetchChunkTexts(results);
+  const filepath = await md.writeQueryResults(strategyName, cypher, results, undefined, chunkTexts);
   return { filepath, resultCount: results.length };
 }
 
@@ -246,7 +316,8 @@ RETURN subject, r, object, r.community_id AS community_id
 LIMIT ${limit}`;
 
   const results = await neo.executeCypherQuery(cypher, params, limit);
-  const filepath = await md.writeQueryResults(strategyName, cypher, results);
+  const chunkTexts = await fetchChunkTexts(results);
+  const filepath = await md.writeQueryResults(strategyName, cypher, results, undefined, chunkTexts);
   return { filepath, resultCount: results.length };
 }
 
@@ -286,7 +357,8 @@ RETURN subject AS subject, r, object AS object, r.community_id AS community_id
 LIMIT ${limit}`;
 
   const results = await neo.executeCypherQuery(cypher, params, limit);
-  const filepath = await md.writeQueryResults(strategyName, cypher, results);
+  const chunkTexts = await fetchChunkTexts(results);
+  const filepath = await md.writeQueryResults(strategyName, cypher, results, undefined, chunkTexts);
   return { filepath, resultCount: results.length };
 }
 

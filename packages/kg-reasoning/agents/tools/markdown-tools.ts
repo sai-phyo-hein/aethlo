@@ -318,7 +318,8 @@ export class MarkdownToolsManager {
     strategy_name: string,
     query: string,
     results: QueryResult[],
-    metadata?: { [key: string]: any }
+    metadata?: { [key: string]: any },
+    chunkTexts?: { [chunkId: string]: { community_id?: string | null; text: string } }
   ): Promise<string> {
     await this.ensureOutputDir();
 
@@ -367,6 +368,21 @@ export class MarkdownToolsManager {
         lines.push("```json");
         lines.push(JSON.stringify(slimmed[i], null, 2));
         lines.push("```\n");
+      }
+    }
+
+    // Worker-fetched chunk texts — keyed by chunk_id, written with explicit
+    // markers so the aggregator can extract them via extractChunkTextsFromFile.
+    // Only written when the worker actually fetched any; no section is emitted
+    // when chunkTexts is empty so files without this section parse cleanly.
+    if (chunkTexts && Object.keys(chunkTexts).length > 0) {
+      lines.push("## Chunk Texts\n");
+      for (const [chunkId, entry] of Object.entries(chunkTexts)) {
+        if (!entry.text) continue;
+        lines.push(`<!-- CHUNK_START: ${chunkId} community: ${entry.community_id ?? ""} -->`);
+        lines.push(entry.text);
+        lines.push(`<!-- CHUNK_END: ${chunkId} -->`);
+        lines.push("");
       }
     }
 
