@@ -776,7 +776,7 @@ export async function aggregateResults(
  * This pass removes those rendered duplicates so the synthesizer never sees
  * the same triple written twice in the markdown.
  *
- * Operates on the already-rendered strings (after renderGroupedRelationships),
+ * Operates on the already-rendered strings (after renderRelationshipLine /
  * not on the raw result objects, so it catches collisions across result shapes
  * (a triple and a 1-hop path that happen to describe the same edge both
  * render to "A -> (pred) -> B").
@@ -794,18 +794,17 @@ function deduplicateRelationshipLines(lines: string[]): string[] {
 
 /**
  * Select results for one community using stratified sampling:
- *   1. Separate triples (have a subject) from paths/other (no subject to group on).
+ *   1. Separate triples (have a subject) from paths/other (no subject anchor).
  *   2. Among triples, count results per subject name and keep the top
  *      TOP_SUBJECTS_PER_COMMUNITY subjects by count.
  *   3. Allocate RELATIONSHIP_WINDOW slots proportionally across those subjects
  *      (rounding down, remainder given to the highest-count subject so the
  *      window is always fully used).
- *   4. Paths are included after triples up to any remaining window space,
- *      since they have no subject anchor and can't be grouped.
+ *   4. Paths are included after triples up to any remaining window space.
  *
- * Returns the selected results in subject-grouped order (all results for
- * subject A, then subject B, …) so renderGroupedRelationships can render
- * them as a tree without a second grouping pass.
+ * Returns the selected results preserving score-rank order within each
+ * subject bucket. Rendering is flat (renderRelationshipLine / renderPathLine)
+ * — consistent across depth-1 triples and depth>1 path chains.
  */
 function stratifyResults(results: any[]): any[] {
   const triples: any[] = [];
@@ -874,27 +873,34 @@ function stratifyResults(results: any[]): any[] {
 }
 
 /**
- * Render an edge line WITHOUT the subject prefix — used inside a subject
- * group where the subject heading already names the anchor.
+ * Render one triple as: subject -> (predicate) -> object | attr | causal | temporal
  *
- *   "  -> (predicate) -> objectName | attr: val"
+ * Extra relationship properties (attribute, causal link/weight, temporal
+ * link — whatever markdown-tools' slimRelProperties actually found on that
+ * edge) are appended after the triple, pipe-separated, in whatever order
+ * their property keys appeared — there is no fixed schema for which
+ * properties exist, since edges carry them inconsistently.
  *
- * Returns null if the result isn't a triple (paths are rendered separately
- * via renderPathLine).
+ * Returns null for non-triple results (paths) — those are rendered
+ * separately by renderPathLine.
  */
-function renderEdgeLine(result: any): string | null {
+function renderRelationshipLine(result: any): string | null {
   if (!result || typeof result !== "object") return null;
   if (!("subject" in result && "predicate" in result && "object" in result)) return null;
 
+  const subj = result.subject;
   const obj = result.object;
   const pred = result.predicate;
+
+  if (!subj || typeof subj !== "object") return null;
   if (!obj || typeof obj !== "object") return null;
   if (typeof pred !== "string" || !pred.trim()) return null;
 
+  const subjName = typeof subj.name === "string" && subj.name.trim() ? subj.name : null;
   const objName = typeof obj.name === "string" && obj.name.trim() ? obj.name : null;
-  if (!objName) return null;
+  if (!subjName || !objName) return null;
 
-  let line = `  -> (${pred}) -> ${objName}`;
+  let line = `${subjName} -> (${pred}) -> ${objName}`;
 
   const properties = result.properties;
   if (properties && typeof properties === "object") {
@@ -905,57 +911,6 @@ function renderEdgeLine(result: any): string | null {
   }
 
   return line;
-}
-
-/**
- * Render the stratified results as a grouped tree.
- *
- * Triples are grouped by subject name — the subject is printed once as a
- * heading and each outgoing edge is indented beneath it:
- *
- *   SubjectName
- *     -> (predicate) -> ObjectName | attr: val
- *     -> (predicate2) -> ObjectName2
- *
- * Paths (no single subject) are rendered flat after the grouped triples,
- * prefixed with a blank line for visual separation.
- *
- * Deduplication (deduplicateRelationshipLines) is applied to the full set
- * of rendered lines before returning, so cross-worker duplicate edges are
- * removed regardless of which subject group they fall into.
- */
-function renderGroupedRelationships(results: any[]): string[] {
-  const groupedLines: string[] = [];
-  const pathLines: string[] = [];
-
-  // Group triples by subject name, preserving order.
-  const bySubject: Map<string, string[]> = new Map();
-  for (const result of results) {
-    const edgeLine = renderEdgeLine(result);
-    if (edgeLine !== null) {
-      const subjName = (result.subject?.name as string) || "?";
-      if (!bySubject.has(subjName)) bySubject.set(subjName, []);
-      bySubject.get(subjName)!.push(edgeLine);
-    } else {
-      const pathLine = renderPathLine(result);
-      if (pathLine) pathLines.push(pathLine);
-    }
-  }
-
-  // Render each subject group.
-  for (const [subjName, edges] of bySubject) {
-    groupedLines.push(subjName);
-    for (const edge of edges) groupedLines.push(edge);
-    groupedLines.push(""); // blank line between groups
-  }
-
-  // Render paths after triples.
-  if (pathLines.length) {
-    if (groupedLines.length) groupedLines.push(""); // separator before paths
-    for (const p of pathLines) groupedLines.push(p);
-  }
-
-  return deduplicateRelationshipLines(groupedLines);
 }
 
 async function writeAggregatedFile(
@@ -1016,8 +971,16 @@ async function writeAggregatedFile(
     const canonicalLinkLinesAcc: string[] = [];
     const seenCanonicalPairs = new Set<string>();
 
-    // Grouped tree render: subjects as headings, edges indented beneath.
-    for (const line of renderGroupedRelationships(results)) lines.push(line);
+    // Flat render — consistent for both depth-1 triples and depth>1 path
+    // chains (which have no single subject to group on). Deduplicate rendered
+    // lines to remove cross-worker duplicate edges.
+    const relLines: string[] = [];
+    for (const result of results) {
+      let relLine = renderRelationshipLine(result);
+      if (relLine === null) relLine = renderPathLine(result);
+      if (relLine) relLines.push(relLine);
+    }
+    for (const line of deduplicateRelationshipLines(relLines)) lines.push(line);
 
     for (const result of results) {
       for (const linkLine of canonicalLinkLines(result, entityDetails, predicateDetails)) {
