@@ -68,7 +68,7 @@ import type { ChatTurn } from "../workflows/state";
 // worker.ts, which only defines executors for these three (plus their
 // legacy "approach"-string aliases for the ReAct fallback path).
 // ---------------------------------------------------------------------------
-const VALID_TOOLS = new Set(["graph_hop", "find_paths", "community_explore"]);
+const VALID_TOOLS = new Set(["graph_hop", "find_paths", "community_explore", "predicate_scan"]);
 
 /**
  * Render compact prior turns as a labelled context block.
@@ -136,20 +136,20 @@ For each strategy, specify:
 - **parameters**: depth, limit, and predicate_properties (see below) — NOT relationship_types
   filters or anything resembling a direct-lookup strategy
 
-## Strategy Types — EXACTLY These Three, Nothing Else
+## Strategy Types — EXACTLY These Four, Nothing Else
 
-Use this strict rule based on how many canonical entity IDs you found:
-1. **0 entities found AND 0 predicates found**: emit ONLY a community_exploration strategy
-   (approach: "community_exploration") — query all relationships filtered by community_id,
-   since there is no entity/predicate anchor to narrow the search.
-2. **Exactly 1 entity found**: emit ONLY an expansion strategy (approach: "expansion") —
-   1-hop neighborhood exploration from that entity.
-3. **2+ entities found**: emit BOTH an expansion strategy (approach: "expansion") AND a path
-   strategy (approach: "path") between the entities — two separate strategies.
+Use this strict rule based on entity and predicate counts:
+1. **0 entities AND 0 predicates**: emit ONLY community_exploration — query all relationships
+   filtered by community_id, no anchor exists.
+2. **0 entities AND predicates exist**: emit ONLY predicate_scan — no entity anchor to hop
+   from, scan by predicate type instead.
+3. **1 entity (any predicate count)**: emit graph_hop; ALSO emit predicate_scan if predicates exist.
+4. **2+ entities (any predicate count)**: emit graph_hop AND find_paths; ALSO emit predicate_scan
+   if predicates exist.
 
-Do NOT emit a "direct" triple-lookup strategy, a predicate-only strategy, or any strategy
-whose approach is not one of "expansion", "path", "community_exploration". This is a strict
-restriction, not a preference — strategies of any other shape will be discarded downstream.
+Do NOT emit a "direct" triple-lookup strategy or any strategy whose approach is not one of
+"expansion", "path", "community_exploration". This is a strict restriction, not a preference
+— strategies of any other shape will be discarded downstream.
 
 ## Predicate Properties
 
@@ -202,9 +202,9 @@ const ORCHESTRATOR_SPEC_PROMPT = `You are an Orchestrator Agent for a knowledge 
 A pre-processor has already resolved canonical entity IDs and predicate IDs from the
 evidence, GROUPED BY COMMUNITY, and a branch-selection step (pure code, already done —
 not your job) has already decided, FOR EACH COMMUNITY INDEPENDENTLY, which tool(s) will
-run: graph_hop ("neighborhoods"), find_paths ("path between"), and/or community_explore
-("large communities" fallback). You will NOT see any other tool, and you must NOT invent
-one.
+run: graph_hop ("neighborhoods"), find_paths ("path between"), community_explore
+("large communities" fallback), and/or predicate_scan ("predicate-anchored relationships").
+You will NOT see any other tool, and you must NOT invent one.
 
 Your ONLY job here is to tune PARAMETERS for the worker_spec(s) already chosen for you —
 you do not choose which tools run, and you do not choose which community a spec applies
@@ -245,8 +245,10 @@ For each community listed below, you'll see:
 ## Parameters You Decide, Per (Community, Branch) Pair
 
 ### graph_hop ("neighborhoods")
-- \`depth\`: 1 or 2. Use 2 only if the question seems to need indirect/second-order
-  connections, not just "what's directly connected to X"
+- \`depth\`: FIXED by entity count — do not change this value:
+  - Exactly 1 entity in this community's section: depth MUST be 4
+  - 2+ entities in this community's section: depth MUST be 2
+  These are hard rules, not defaults. Do not deviate based on the question wording.
 - \`limit\`: how many relationships to return (default 50; raise for broad exploratory
   questions, lower for narrow ones). When comparing communities, keep limits comparable
   across communities unless the question itself implies one needs deeper coverage.
@@ -261,6 +263,10 @@ For each community listed below, you'll see:
 ### community_explore ("large communities" fallback)
 - \`limit\`: how many relationships to return (default 100, since this branch only fires
   when there's no entity/predicate anchor to narrow the search for that community)
+
+### predicate_scan ("predicate-anchored relationships")
+- \`limit\`: how many relationships to return (default 50). Raise for broad predicates
+  that are likely common in the graph; lower for narrow/specific ones.
 
 ## Predicate Properties — Required For Every Spec
 
@@ -306,7 +312,7 @@ are listed, do not merge two communities' specs into one even for the same branc
       "chunk_ids": [],
       "community_ids": ["<THIS community's ID only — exactly one>"],
       "parameters": {
-        "depth": 1,
+        "depth": 2,
         "limit": 50,
         "predicate_properties": ["causal_strength", "temporal_link"]
       }
@@ -454,16 +460,24 @@ export class OrchestratorAgent {
    * Decide which tool(s) fire for ONE set of entities/predicates — pure
    * TypeScript, no LLM judgment call.
    *
-   * Strict rule, exactly as specified:
-   *   - 0 filtered entities AND 0 filtered predicates -> community_explore only
-   *   - 1 filtered entity (any predicate count)        -> graph_hop only
-   *   - 2+ filtered entities                            -> graph_hop AND find_paths,
-   *                                                         as two separate branches
+   * Rules:
+   *   - 0 entities AND 0 predicates -> community_explore only
+   *   - 0 entities AND predicates   -> predicate_scan only
+   *   - 1 entity  (any predicates)  -> graph_hop + predicate_scan (if predicates)
+   *   - 2+ entities (any predicates)-> graph_hop + find_paths + predicate_scan (if predicates)
+   *
+   * predicate_scan always fires alongside other tools when predicates exist,
+   * giving a predicate-anchored view independent of entity traversal.
    */
   private static selectBranches(entityIds: string[], predicateIds: string[]): string[] {
-    if (!entityIds.length && !predicateIds.length) return ["community_explore"];
-    if (entityIds.length >= 2) return ["graph_hop", "find_paths"];
-    return ["graph_hop"];
+    const hasPredicates = predicateIds.length > 0;
+    if (!entityIds.length && !hasPredicates) return ["community_explore"];
+    if (!entityIds.length) return ["predicate_scan"];
+    const branches: string[] = [];
+    branches.push("graph_hop");
+    if (entityIds.length >= 2) branches.push("find_paths");
+    if (hasPredicates) branches.push("predicate_scan");
+    return branches;
   }
 
   /**
@@ -748,6 +762,10 @@ crowd out another's.`;
       const wants = (branch: string) => !onlyPairs || onlyPairs.has(OrchestratorAgent.pairKey(cid, branch));
 
       if (branches.includes("graph_hop") && wants("graph_hop")) {
+        // depth 4 for a single entity (needs wider reach with no find_paths
+        // partner), depth 2 for 2+ entities (find_paths covers longer-range
+        // connectivity for those specs).
+        const hopDepth = entityIds.length === 1 ? 4 : 2;
         specs.push({
           tool: "graph_hop",
           name: `entity_neighborhood_${cid || "all"}`,
@@ -755,7 +773,7 @@ crowd out another's.`;
           predicate_ids: predicateIds,
           chunk_ids: [],
           community_ids: communityIdsField,
-          parameters: { depth: 1, limit: 50, predicate_properties: [] },
+          parameters: { depth: hopDepth, limit: 50, predicate_properties: [] },
         });
       }
 
@@ -780,6 +798,18 @@ crowd out another's.`;
           chunk_ids: [],
           community_ids: communityIdsField,
           parameters: { limit: 100, predicate_properties: [] },
+        });
+      }
+
+      if (branches.includes("predicate_scan") && wants("predicate_scan")) {
+        specs.push({
+          tool: "predicate_scan",
+          name: `predicate_relationship_scan_${cid || "all"}`,
+          entity_ids: [],
+          predicate_ids: predicateIds,
+          chunk_ids: [],
+          community_ids: communityIdsField,
+          parameters: { limit: 50, predicate_properties: [] },
         });
       }
     }

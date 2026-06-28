@@ -42,6 +42,31 @@
  * many results a strategy actually found. Each execute* function below
  * now returns resultCount alongside filepath, and executeStrategy surfaces
  * it as resultsCount.
+ *
+ * ALSO FIXED: graph_hop's RETURN clause now uses `start AS subject` and
+ * `connected AS object` so slimResult in markdown-tools.ts recognises the
+ * triple shape and serialises results correctly. The previous aliases
+ * (start, connected) fell through to the generic key-by-key path, producing
+ * {start, r, connected} objects that isValidResult in aggregator.ts rejected
+ * entirely, meaning the aggregator always reported 0 unique results.
+ *
+ * ALSO FIXED: find_paths no longer returns `relationships(path) AS rels`.
+ * slimResult already extracts everything from the path object itself via
+ * slimPath (predicate type, chunk_id, community_id, extra edge properties
+ * per hop) — the separate rels column was pure duplication that inflated
+ * the raw Neo4j payload before slimming with no benefit to any downstream
+ * consumer.
+ *
+ * ALSO FIXED: predicate_ids from the worker spec are now wired into the
+ * Cypher queries as a relationship filter (`r.canonical_id IN $predicate_ids`
+ * for graph_hop, `ALL(r IN relationships(p) WHERE r.canonical_id IN
+ * $predicate_ids)` for find_paths). Previously predicate_ids were present
+ * on every spec the orchestrator emitted but silently dropped at dispatch —
+ * the preprocessor's filtered predicates never influenced which edges were
+ * actually traversed. The filter is applied only when predicate_ids is
+ * non-empty, so specs with an empty predicate_ids list behave exactly as
+ * before. community_explore has no entity anchor so predicate filtering
+ * there would be incorrect; it remains unchanged.
  */
 
 import { _getManager as _getNeo4jManager } from "./tools/neo4j-tools";
@@ -65,10 +90,16 @@ function getMarkdownManager(requestId?: string): MarkdownToolsManager {
 
 /**
  * Run graph expansion from entity IDs and save results.
+ *
+ * predicateIds filters traversed edges to only those whose canonical_id is
+ * in the preprocessor's filtered predicate set. Empty list = no filter
+ * (traverse all edge types), which preserves the previous behaviour for
+ * specs that don't supply predicates.
  */
 async function executeExpansion(
   entityIds: string[],
   communityIds: string[],
+  predicateIds: string[],
   parameters: { [key: string]: any },
   strategyName: string,
   requestId?: string
@@ -86,8 +117,12 @@ async function executeExpansion(
   let cypher: string;
 
   if (depth === 1) {
+    // Use `start AS subject` and `connected AS object` so slimResult in
+    // markdown-tools.ts recognises the triple shape ({subject, r, object})
+    // and serialises correctly. The previous aliases (start, connected) fell
+    // through to the generic path, producing objects aggregator.ts rejected.
     const pattern = `(start)-[r${relFilter}]-(connected)`;
-    const returnClause = "RETURN start, r, connected, r.community_id AS community_id";
+    const returnClause = "RETURN start AS subject, r, connected AS object, r.community_id AS community_id";
 
     let communityFilter = "";
     if (communityIds && communityIds.length > 0) {
@@ -95,26 +130,40 @@ async function executeExpansion(
       params.community_ids = communityIds;
     }
 
-    cypher = `MATCH (start)
-WHERE start.canonical_id IN $entity_ids
-MATCH ${pattern}
-WHERE true ${communityFilter}
-${returnClause}
-LIMIT ${limit}`;
-  } else {
-    const pattern = `path = (start)-[r${relFilter}*1..${depth}]-(connected)`;
-    const returnClause = "RETURN path, relationships(path) AS rels";
-
-    let communityFilter = "";
-    if (communityIds && communityIds.length > 0) {
-      communityFilter = "WHERE ALL(rel IN relationships(path) WHERE rel.community_id IN $community_ids)";
-      params.community_ids = communityIds;
+    let predicateFilter = "";
+    if (predicateIds && predicateIds.length > 0) {
+      predicateFilter = "AND r.canonical_id IN $predicate_ids";
+      params.predicate_ids = predicateIds;
     }
 
     cypher = `MATCH (start)
 WHERE start.canonical_id IN $entity_ids
 MATCH ${pattern}
-${communityFilter}
+WHERE true ${communityFilter} ${predicateFilter}
+${returnClause}
+LIMIT ${limit}`;
+  } else {
+    const pattern = `path = (start)-[r${relFilter}*1..${depth}]-(connected)`;
+    // No `rels` column — slimPath already extracts predicate type, chunk_id,
+    // community_id, and extra edge properties directly from the path object.
+    const returnClause = "RETURN path";
+
+    const conditions: string[] = [];
+    if (communityIds && communityIds.length > 0) {
+      conditions.push("ALL(rel IN relationships(path) WHERE rel.community_id IN $community_ids)");
+      params.community_ids = communityIds;
+    }
+    if (predicateIds && predicateIds.length > 0) {
+      conditions.push("ALL(rel IN relationships(path) WHERE rel.canonical_id IN $predicate_ids)");
+      params.predicate_ids = predicateIds;
+    }
+
+    const whereClause = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    cypher = `MATCH (start)
+WHERE start.canonical_id IN $entity_ids
+MATCH ${pattern}
+${whereClause}
 ${returnClause}
 LIMIT ${limit}`;
   }
@@ -126,10 +175,14 @@ LIMIT ${limit}`;
 
 /**
  * Run shortest-path search between entity pairs and save results.
+ *
+ * predicateIds restricts the path to edges whose canonical_id is in the
+ * preprocessor's filtered predicate set. Empty list = no filter.
  */
 async function executePath(
   entityIds: string[],
   communityIds: string[],
+  predicateIds: string[],
   parameters: { [key: string]: any },
   strategyName: string,
   requestId?: string
@@ -141,18 +194,25 @@ async function executePath(
   const maxDepth = parameters.depth ?? 3;
 
   const params: QueryParams = { entity_ids: entityIds };
-  let communityFilter = "";
+
+  const conditions: string[] = [];
   if (communityIds && communityIds.length > 0) {
-    communityFilter = "WHERE ALL(r IN relationships(p) WHERE r.community_id IN $community_ids)";
+    conditions.push("ALL(r IN relationships(p) WHERE r.community_id IN $community_ids)");
     params.community_ids = communityIds;
   }
+  if (predicateIds && predicateIds.length > 0) {
+    conditions.push("ALL(r IN relationships(p) WHERE r.canonical_id IN $predicate_ids)");
+    params.predicate_ids = predicateIds;
+  }
+
+  const whereClause = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
 
   const cypher = `MATCH (a), (b)
 WHERE a.canonical_id IN $entity_ids
   AND b.canonical_id IN $entity_ids
   AND a <> b
 MATCH p = shortestPath((a)-[*1..${maxDepth}]-(b))
-${communityFilter}
+${whereClause}
 RETURN p
 LIMIT ${limit}`;
 
@@ -163,6 +223,10 @@ LIMIT ${limit}`;
 
 /**
  * Run broad community exploration by querying all relationships in the community.
+ *
+ * No predicate filter here — community_explore fires only when there are no
+ * entity or predicate anchors at all, so filtering by predicate_ids would be
+ * incorrect (there are none, by definition of this branch).
  */
 async function executeCommunityExploration(
   communityIds: string[],
@@ -179,6 +243,46 @@ async function executeCommunityExploration(
   const cypher = `MATCH (subject)-[r]->(object)
 WHERE r.community_id IN $community_ids
 RETURN subject, r, object, r.community_id AS community_id
+LIMIT ${limit}`;
+
+  const results = await neo.executeCypherQuery(cypher, params, limit);
+  const filepath = await md.writeQueryResults(strategyName, cypher, results);
+  return { filepath, resultCount: results.length };
+}
+
+/**
+ * Scan all relationships matching the filtered predicate_ids, scoped to the
+ * community. Returns triples (subject/r/object) so every downstream consumer
+ * (slimResult, isValidResult, renderRelationshipLine in aggregator.ts) handles
+ * them identically to graph_hop depth-1 results.
+ *
+ * Fires whenever predicates are present — with entities (alongside graph_hop/
+ * find_paths) or without (as the sole worker). Gives the synthesizer a
+ * predicate-anchored view: "which nodes does this relationship type connect"
+ * independently of which specific entities were resolved.
+ */
+async function executePredicateScan(
+  communityIds: string[],
+  predicateIds: string[],
+  parameters: { [key: string]: any },
+  strategyName: string,
+  requestId?: string
+): Promise<ExecResult> {
+  const neo = _getNeo4jManager();
+  const md = getMarkdownManager(requestId);
+
+  const limit = parameters.limit ?? 50;
+  const params: QueryParams = { predicate_ids: predicateIds };
+
+  const conditions: string[] = ["r.canonical_id IN $predicate_ids"];
+  if (communityIds && communityIds.length > 0) {
+    conditions.push("r.community_id IN $community_ids");
+    params.community_ids = communityIds;
+  }
+
+  const cypher = `MATCH (subject)-[r]->(object)
+WHERE ${conditions.join("\n  AND ")}
+RETURN subject AS subject, r, object AS object, r.community_id AS community_id
 LIMIT ${limit}`;
 
   const results = await neo.executeCypherQuery(cypher, params, limit);
@@ -203,6 +307,7 @@ function dispatchGraphHop(spec: { [key: string]: any }, name: string, requestId?
   return executeExpansion(
     spec.entity_ids ?? [],
     spec.community_ids ?? [],
+    spec.predicate_ids ?? [],
     spec.parameters ?? {},
     name,
     requestId
@@ -213,6 +318,7 @@ function dispatchFindPaths(spec: { [key: string]: any }, name: string, requestId
   return executePath(
     spec.entity_ids ?? [],
     spec.community_ids ?? [],
+    spec.predicate_ids ?? [],
     spec.parameters ?? {},
     name,
     requestId
@@ -228,11 +334,22 @@ function dispatchCommunityExplore(spec: { [key: string]: any }, name: string, re
   );
 }
 
+function dispatchPredicateScan(spec: { [key: string]: any }, name: string, requestId?: string): Promise<ExecResult> {
+  return executePredicateScan(
+    spec.community_ids ?? [],
+    spec.predicate_ids ?? [],
+    spec.parameters ?? {},
+    name,
+    requestId
+  );
+}
+
 const TOOL_MAP: Record<string, DispatchFn> = {
   // New spec vocabulary
   graph_hop: dispatchGraphHop,
   find_paths: dispatchFindPaths,
   community_explore: dispatchCommunityExplore,
+  predicate_scan: dispatchPredicateScan,
   // Legacy "approach" strings — same executors, different entry key, so
   // the ReAct-fallback orchestrator path keeps working unmodified.
   expansion: dispatchGraphHop,
@@ -248,8 +365,8 @@ export class WorkerAgent {
    * Execute a worker spec (new-style) or legacy strategy dict.
    *
    * Accepts both shapes:
-   *   New:    {tool: "graph_hop", entity_ids: [...], parameters: {...}}
-   *   Legacy: {approach: "expansion", canonicalIds: {entities: [...]}, ...}
+   *   New:    {tool: "graph_hop", entity_ids: [...], predicate_ids: [...], parameters: {...}}
+   *   Legacy: {approach: "expansion", canonicalIds: {entities: [...], predicates: [...]}, ...}
    *
    * Legacy dicts are normalized into the new shape before dispatch so
    * there is exactly one execution path, not two parallel ones.

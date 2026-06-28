@@ -31,14 +31,21 @@
  * capability — not a special mode gated behind detecting a "generative"
  * question type. See SYNTHESIZER_SYSTEM_PROMPT for the full behavior.
  *
- * SCALING — ONE-SHOT VS MAP-REDUCE: the threshold is communityCount >= 3.
- * Below that, one LLM call reads the whole aggregated file directly. At
- * or above it, aggregator.splitByCommunity() splits the file into
- * per-community sections, each summarized in parallel (Promise.all,
- * mirroring the Python version's ThreadPoolExecutor pattern), then
- * combined by one final LLM call. This scales to arbitrarily many
- * communities since each summarization call's input size is bounded by
- * the aggregator's own per-community caps regardless of community count.
+ * SCALING — ONE-SHOT VS MAP-REDUCE: routing is decided by BOTH a token
+ * budget check AND community count — whichever threshold is hit first
+ * triggers map-reduce. Token counting uses a fast character-based estimate
+ * (chars / 3.5 for mixed Thai/English) with no external dependency and
+ * negligible latency. If the combined content + history exceeds
+ * TOKEN_BUDGET_CHARS, map-reduce fires regardless of community count, so
+ * even a single-community query with a very large aggregated file stays
+ * within the model's safe operating range. At or above
+ * MAP_REDUCE_COMMUNITY_THRESHOLD communities, map-reduce fires regardless
+ * of token count. Below both thresholds, one LLM call reads the whole
+ * aggregated file directly. Per-community sections that individually
+ * exceed PER_SECTION_MAX_CHARS are truncated with an explicit marker
+ * before being handed to the map step. Chat history is trimmed from the
+ * oldest verbatim end when it alone exceeds HISTORY_MAX_CHARS, keeping
+ * the digest entry intact.
  *
  * NO-RESULTS DETECTION: aggregatedFilepath being falsy is the
  * authoritative no-results signal (the aggregator never writes a file
@@ -65,6 +72,16 @@ import { splitByCommunity } from "./aggregator";
 import type { ChatTurn } from "../workflows/state";
 
 const MAP_REDUCE_COMMUNITY_THRESHOLD = 3;
+
+// Token budget constants — all in CHARACTERS (not tokens).
+// Estimate: ~3.5 chars per token for mixed Thai/English.
+// 120 000 tokens × 3.5 = 420 000 chars combined input budget.
+const TOKEN_BUDGET_CHARS = 420_000;
+// 60 000 tokens × 3.5 = 210 000 chars per community section.
+const PER_SECTION_MAX_CHARS = 210_000;
+// 20 000 tokens × 3.5 = 70 000 chars for chat history.
+const HISTORY_MAX_CHARS = 70_000;
+
 const THAI_CHAR_RE = /[\u0E00-\u0E7F]/;
 
 /**
@@ -93,6 +110,67 @@ function detectResponseLanguage(userQuery: string): "Thai" | "English" {
  * answer a new question using only something it (or the user) said
  * earlier, bypassing retrieval entirely.
  */
+/**
+ * Estimate token count from character length.
+ * Conservative mixed Thai/English ratio: 3.5 chars per token.
+ */
+function estimateTokens(text: string): number {
+  // o200k_base (GPT-4.1-mini): ~4 chars/token for English,
+  // ~2 chars/token for Thai (no word boundaries, denser tokenization).
+  // Use 2.0 as a conservative floor — underestimating token count
+  // (thinking we're under budget when we're not) is the dangerous
+  // direction, so we err toward overestimating.
+  const thaiCharCount = (text.match(/[\u0E00-\u0E7F]/g) || []).length;
+  const thaiRatio = thaiCharCount / Math.max(text.length, 1);
+  // Interpolate between 4.0 (pure English) and 2.0 (pure Thai)
+  const charsPerToken = 4.0 - (thaiRatio * 2.0);
+  return Math.ceil(text.length / charsPerToken);
+}
+
+/**
+ * Trim chat history so its rendered form stays within HISTORY_MAX_CHARS.
+ * Removes verbatim turns from the OLDEST end first, preserving the digest
+ * entry and the most recent verbatim turns.
+ */
+function trimChatHistory(history: ChatTurn[]): ChatTurn[] {
+  if (!history || !history.length) return [];
+  const rendered = formatChatHistory(history);
+  if (rendered.length <= HISTORY_MAX_CHARS) return history;
+
+  const digestTurns = history.filter((t) => t.isDigest || t.role === "system");
+  let verbatimTurns = history.filter((t) => !t.isDigest && t.role !== "system");
+
+  while (verbatimTurns.length > 0) {
+    verbatimTurns = verbatimTurns.slice(1);
+    const candidate = formatChatHistory([...digestTurns, ...verbatimTurns]);
+    if (candidate.length <= HISTORY_MAX_CHARS) return [...digestTurns, ...verbatimTurns];
+  }
+
+  if (digestTurns.length) {
+    const digestText = digestTurns.map((t) => t.content).join("\n");
+    if (digestText.length > HISTORY_MAX_CHARS) {
+      const truncated = digestText.substring(0, HISTORY_MAX_CHARS) + "\n\n[digest truncated — too large]";
+      return [{ role: "system", content: truncated, isDigest: true }];
+    }
+    return digestTurns;
+  }
+
+  return [];
+}
+
+/**
+ * Truncate a single community section to PER_SECTION_MAX_CHARS if needed,
+ * appending an explicit marker so the map-step model knows it's seeing
+ * partial content.
+ */
+function truncateSection(sectionText: string): string {
+  if (sectionText.length <= PER_SECTION_MAX_CHARS) return sectionText;
+  return (
+    sectionText.substring(0, PER_SECTION_MAX_CHARS) +
+    "\n\n[section truncated — content exceeded per-community token budget]"
+  );
+}
+
 function formatChatHistory(history?: ChatTurn[]): string {
   if (!history || history.length === 0) return "";
 
@@ -374,11 +452,43 @@ export class SynthesizerAgent {
     }
 
     const sections = splitByCommunity(content);
-    const historyBlock = formatChatHistory(chatHistory);
+
+    // Trim history to its sub-budget before measuring combined size.
+    const trimmedHistory = trimChatHistory(chatHistory || []);
+    const historyBlock = formatChatHistory(trimmedHistory);
+
+    // Log token estimates for observability.
+    const contentTokens = estimateTokens(content);
+    const historyTokens = estimateTokens(historyBlock);
+    console.log(
+      `[Synthesizer] Token estimate — content: ~${contentTokens}, ` +
+      `history: ~${historyTokens}, total: ~${contentTokens + historyTokens} ` +
+      `(char budget: ${TOKEN_BUDGET_CHARS}, estimated tokens in content: ~${contentTokens}, history: ~${historyTokens})`
+    );
+
+    // Route: map-reduce if combined char count exceeds budget OR if
+    // community count is at/above the community threshold.
+    const combinedChars = content.length + historyBlock.length;
+    const useMapReduce =
+      combinedChars > TOKEN_BUDGET_CHARS ||
+      sections.length >= MAP_REDUCE_COMMUNITY_THRESHOLD;
 
     let answer: string;
-    if (sections.length >= MAP_REDUCE_COMMUNITY_THRESHOLD) {
-      answer = await this.synthesizeMapReduce(userQuery, sections, historyBlock);
+    if (useMapReduce) {
+      console.log(
+        `[Synthesizer] Routing to map-reduce ` +
+        `(reason: ${combinedChars > TOKEN_BUDGET_CHARS ? "token budget exceeded" : "community threshold reached"}, ` +
+        `communities: ${sections.length})`
+      );
+      // Truncate sections that exceed per-section cap.
+      const cappedSections: [string, string][] = sections.map(
+        ([cid, text]) => [cid, truncateSection(text)] as [string, string]
+      );
+      // Fallback: if no community markers found, treat whole content as one section.
+      const effectiveSections: [string, string][] = cappedSections.length > 0
+        ? cappedSections
+        : [["all", truncateSection(content)] as [string, string]];
+      answer = await this.synthesizeMapReduce(userQuery, effectiveSections, historyBlock);
     } else {
       answer = await this.synthesizeOneShot(userQuery, content, historyBlock);
     }

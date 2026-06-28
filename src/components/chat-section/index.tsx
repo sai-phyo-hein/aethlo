@@ -164,7 +164,11 @@ export const ChatInterface = () => {
                     // backend echoes it on the response chunk). Falls back to the
                     // placeholder id if an older backend omits it.
                     id: chunk.chatTime ?? msg.id,
-                    content: chunk.data?.answer || chunk.data?.message || msg.content,
+                    content: chunk.data?.answer || msg.content,
+                    synthesisQuality: chunk.data?.synthesisQuality,
+                    isFollowupQuery: chunk.data?.metadata?.isFollowupQuery,
+                    skippedRetrieval: chunk.data?.metadata?.skippedRetrieval,
+                    executionTimeSeconds: chunk.data?.metadata?.executionTimeSeconds,
                     thinkingSteps: (msg.thinkingSteps || []).map(s => ({ ...s, status: "complete" })),
                   };
 

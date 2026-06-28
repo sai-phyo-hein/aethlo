@@ -108,6 +108,7 @@ export interface ChunkTextEntry {
 
 export interface PreProcessorOutput {
     expanded_query: string;
+    evidence_ids: string[];
     entity_ids: string[];
     predicate_ids: string[];
     community_ids: string[];
@@ -259,6 +260,15 @@ export class PreProcessor {
             console.log("  ⚠️  Community resolution returned nothing — skipping hard filter");
         }
 
+        // Capture the Qdrant point IDs of every evidence record that survived
+        // the hard community filter — these are the evidence_registry UUIDs
+        // that actually backed this turn, stored as the DynamoDB `evidence`
+        // column (see index.ts's persistChatTurn). Collected here, after the
+        // community gate but before Stage A/B filtering, so the full set of
+        // community-relevant evidence is recorded regardless of which specific
+        // entities/predicates Stage B ultimately selected.
+        const evidenceIds: string[] = evidence.map((e: any) => String(e.id));
+
         // Step 5 – structure sources, grouped by community_id
         const { sources, communityIds } = this.structureSources(evidence);
 
@@ -343,6 +353,7 @@ export class PreProcessor {
         return this.buildOutput({
             userQuery,
             expandedQuery: expanded,
+            evidenceIds,
             entityIds,
             entityDetails,
             predicateIds,
@@ -1217,6 +1228,7 @@ export class PreProcessor {
     private buildOutput(params: {
         userQuery: string;
         expandedQuery: string;
+        evidenceIds?: string[];
         entityIds: string[];
         entityDetails: Record<string, CanonicalDetail>;
         predicateIds: string[];
@@ -1249,6 +1261,7 @@ export class PreProcessor {
 
         return {
             expanded_query: params.expandedQuery,
+            evidence_ids: params.evidenceIds || [],
             entity_ids: params.entityIds,
             predicate_ids: params.predicateIds,
             community_ids: params.communityIds,
@@ -1299,6 +1312,7 @@ export class PreProcessor {
     private emptyResult(expandedQuery: string = ""): PreProcessorOutput {
         return {
             expanded_query: expandedQuery,
+            evidence_ids: [],
             entity_ids: [],
             predicate_ids: [],
             community_ids: [],

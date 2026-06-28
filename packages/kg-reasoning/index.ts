@@ -31,6 +31,14 @@ declare const awslambda: {
 // provides types at build time. Reused across warm invocations.
 const ddbDocClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
+// ---------------------------------------------------------------------------
+// Debug mode — set DEBUG_MODE=true in Lambda environment variables to enable
+// verbose streaming (model names, raw query, full workflow state, UUID arrays,
+// error stack traces). In production leave unset or set to "false" — the UI
+// gets everything it needs without any of the internal plumbing details.
+// ---------------------------------------------------------------------------
+const DEBUG_MODE = process.env.DEBUG_MODE === "true";
+
 /**
  * Persist one chat turn to the ChatMessages table. Non-fatal by design: a
  * missing table name or a write error must never break the streamed answer.
@@ -339,12 +347,15 @@ export const handler = awslambda.streamifyResponse(
         try {
             const pad = " ".repeat(1024);
 
-            // Initialize workflow
-            responseStream.write(JSON.stringify({ 
-                type: "initializing", 
-                requestId: requestId, 
-                message: "Starting multi-agent KG reasoning workflow..." 
-            }) + pad + "\n");
+            // Initialize workflow — debug only (exposes no sensitive data but
+            // adds noise to the network tab in production).
+            if (DEBUG_MODE) {
+                responseStream.write(JSON.stringify({ 
+                    type: "initializing", 
+                    requestId: requestId, 
+                    message: "Starting multi-agent KG reasoning workflow..." 
+                }) + pad + "\n");
+            }
 
             // Get configuration from environment
             const llmProvider = process.env.REASONING_PROVIDER || "openrouter";
@@ -352,25 +363,30 @@ export const handler = awslambda.streamifyResponse(
             const workerModel = process.env.WORKER_MODEL || "anthropic/claude-3.5-sonnet";
             const synthesizerModel = process.env.SYNTHESIZER_MODEL || "anthropic/claude-3.5-sonnet";
 
-            responseStream.write(JSON.stringify({ 
-                type: "ready", 
-                requestId: requestId, 
-                message: "Configuration loaded",
-                config: {
-                    provider: llmProvider,
-                    orchestratorModel: orchestratorModel,
-                    workerModel: workerModel,
-                    synthesizerModel: synthesizerModel
-                }
-            }) + pad + "\n");
+            // ready chunk exposes provider + model names — debug only.
+            if (DEBUG_MODE) {
+                responseStream.write(JSON.stringify({ 
+                    type: "ready", 
+                    requestId: requestId, 
+                    message: "Configuration loaded",
+                    config: {
+                        provider: llmProvider,
+                        orchestratorModel: orchestratorModel,
+                        workerModel: workerModel,
+                        synthesizerModel: synthesizerModel
+                    }
+                }) + pad + "\n");
+            }
 
-            // Execute the multi-agent workflow
-            responseStream.write(JSON.stringify({ 
-                type: "processing", 
-                requestId: requestId, 
-                message: "Running orchestrator → workers → synthesizer workflow",
-                query: userMessage
-            }) + pad + "\n");
+            // processing chunk echoes the raw user query — debug only.
+            if (DEBUG_MODE) {
+                responseStream.write(JSON.stringify({ 
+                    type: "processing", 
+                    requestId: requestId, 
+                    message: "Running orchestrator → workers → synthesizer workflow",
+                    query: userMessage
+                }) + pad + "\n");
+            }
 
             const previousTurns: PreviousTurnContext[] = classifyLookbackRows.map((r) => ({
                 userInput: r.userInput || "",
@@ -401,24 +417,55 @@ export const handler = awslambda.streamifyResponse(
                 },
             });
 
-            // Stream progress updates
-            responseStream.write(JSON.stringify({ 
-                type: "workflow_complete", 
-                requestId: requestId,
-                message: "Workflow completed successfully",
-                summary: {
-                    status: finalState.status,
-                    strategiesExecuted: finalState.strategies.length,
-                    entitiesFound: finalState.entitiesFound.length,
-                    predicatesFound: finalState.predicatesFound.length,
-                    communitiesIdentified: finalState.communitiesIdentified.length,
-                    totalResults: finalState.totalResultsCount,
-                    executionTime: finalState.executionTimeSeconds
-                }
-            }) + pad + "\n");
+            // workflow_complete exposes internal pipeline counts — debug only.
+            if (DEBUG_MODE) {
+                responseStream.write(JSON.stringify({ 
+                    type: "workflow_complete", 
+                    requestId: requestId,
+                    message: "Workflow completed successfully",
+                    summary: {
+                        status: finalState.status,
+                        strategiesExecuted: finalState.strategies.length,
+                        entitiesFound: finalState.entitiesFound.length,
+                        predicatesFound: finalState.predicatesFound.length,
+                        communitiesIdentified: finalState.communitiesIdentified.length,
+                        totalResults: finalState.totalResultsCount,
+                        executionTime: finalState.executionTimeSeconds
+                    }
+                }) + pad + "\n");
+            }
 
-            // Send final answer
-            responseStream.write(JSON.stringify({ 
+            // Send final answer.
+            // Production payload: only what the UI actually needs.
+            // Debug payload: adds raw UUID arrays, internal counts, and the
+            // full workflow state for inspection in the network tab.
+            const productionData = {
+                answer: finalState.finalAnswer,
+                synthesisQuality: finalState.synthesisQuality,
+                metadata: {
+                    isFollowupQuery: finalState.isFollowupQuery,
+                    skippedRetrieval: finalState.skippedRetrieval,
+                    // s.approach is only set on legacy ReAct-fallback strategies;
+                    // new-architecture specs use s.tool instead (graph_hop/
+                    // find_paths/community_explore).
+                    strategies: finalState.strategies.map(s => ({ name: s.name, approach: s.tool ?? s.approach })),
+                    executionTimeSeconds: finalState.executionTimeSeconds,
+                },
+            };
+            const debugExtra = DEBUG_MODE ? {
+                metadata: {
+                    ...productionData.metadata,
+                    entitiesFound: finalState.entitiesFound,
+                    predicatesFound: finalState.predicatesFound,
+                    communitiesIdentified: finalState.communitiesIdentified,
+                    resolutionMethod: finalState.resolutionMethod,
+                    filesRead: finalState.filesRead,
+                    resultsAnalyzed: finalState.resultsAnalyzed,
+                    preprocessorChunkIds: finalState.preprocessor_chunk_ids,
+                },
+                fullState: finalState,
+            } : {};
+            responseStream.write(JSON.stringify({
                 type: "response",
                 requestId: requestId,
                 // Echo the server-generated chatTime so the client can adopt it
@@ -427,28 +474,7 @@ export const handler = awslambda.streamifyResponse(
                 // (see persistChatTurn / aggregator-store.buildKey), so a later
                 // load/delete can target the backend row directly.
                 chatTime: chatTime,
-                data: {
-                    answer: finalState.finalAnswer,
-                    synthesisQuality: finalState.synthesisQuality,
-                    metadata: {
-                        isFollowupQuery: finalState.isFollowupQuery,
-                        skippedRetrieval: finalState.skippedRetrieval,
-                        entitiesFound: finalState.entitiesFound,
-                        predicatesFound: finalState.predicatesFound,
-                        communitiesIdentified: finalState.communitiesIdentified,
-                        // s.approach is only set on legacy ReAct-fallback strategies;
-                        // new-architecture specs use s.tool instead (graph_hop/
-                        // find_paths/community_explore) — report whichever is
-                        // actually populated rather than letting this silently
-                        // become "approach: undefined" for every primary-path query.
-                        strategies: finalState.strategies.map(s => ({ name: s.name, approach: s.tool ?? s.approach })),
-                        resolutionMethod: finalState.resolutionMethod,
-                        filesRead: finalState.filesRead,
-                        resultsAnalyzed: finalState.resultsAnalyzed,
-                        executionTimeSeconds: finalState.executionTimeSeconds
-                    },
-                    fullState: finalState
-                }
+                data: { ...productionData, ...debugExtra },
             }) + "\n");
 
             // Persist the turn to DynamoDB (best-effort). Done after the final
@@ -471,7 +497,7 @@ export const handler = awslambda.streamifyResponse(
                 // would break the match with aggregatorNode's S3 upload key.
                 chatTime: finalState.chatTime || chatTime,
                 userInput: userMessage,
-                evidence: finalState.preprocessor_chunk_ids || [],
+                evidence: finalState.preprocessor_evidence_ids || [],
                 filteredEntities: finalState.preprocessor_entity_details || {},
                 filteredPredicates: finalState.preprocessor_predicate_details || {},
                 aiAnswer: finalState.finalAnswer || "",
@@ -488,7 +514,8 @@ export const handler = awslambda.streamifyResponse(
                 type: "error", 
                 requestId: requestId, 
                 message: String(error),
-                stack: error instanceof Error ? error.stack : undefined
+                // Stack traces expose internal file paths — debug only.
+                ...(DEBUG_MODE && error instanceof Error ? { stack: error.stack } : {}),
             }) + "\n");
         } finally {
             responseStream.end(); // Only called ONCE at the very end

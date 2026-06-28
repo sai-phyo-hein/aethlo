@@ -181,6 +181,11 @@ export interface MultiAgentState {
 
     // ===== PreProcessor Outputs =====
     expandedQuery: string;
+    // Qdrant evidence_registry point UUIDs for every evidence record that
+    // survived the hard community filter — the authoritative reference to
+    // which source passages backed this turn's answer, persisted as the
+    // DynamoDB `evidence` column (see index.ts's persistChatTurn).
+    preprocessor_evidence_ids: string[];
     preprocessor_entity_ids: string[];
     preprocessor_predicate_ids: string[];
     preprocessor_raw_entity_names: string[];
@@ -296,6 +301,7 @@ export function createInitialState(params: {
         skippedRetrieval: false,
 
         expandedQuery: "",
+        preprocessor_evidence_ids: [],
         preprocessor_entity_ids: [],
         preprocessor_predicate_ids: [],
         preprocessor_raw_entity_names: [],
@@ -377,6 +383,7 @@ export function updateStateFromPreprocessor(
     return {
         ...state,
         expandedQuery: preprocessorOutput.expanded_query || "",
+        preprocessor_evidence_ids: preprocessorOutput.evidence_ids || [],
         preprocessor_entity_ids: preprocessorOutput.entity_ids || [],
         preprocessor_predicate_ids: preprocessorOutput.predicate_ids || [],
         preprocessor_raw_entity_names: preprocessorOutput.raw_entity_names || [],

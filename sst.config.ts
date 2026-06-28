@@ -39,6 +39,7 @@ export default $config({
         SOURCE_DOC_BUCKET: "cmu-ci-documents",
         AGGREGATED_RESULTS_BUCKET : "ci-aggregated-results",
         CHAT_TABLE_NAME: chatTable.name,
+        DEBUG_MODE: "false"
       },
       permissions: [
         {

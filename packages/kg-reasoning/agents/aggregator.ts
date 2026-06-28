@@ -750,6 +750,35 @@ export async function aggregateResults(
  * touching multiple communities (a path crossing village boundaries) is
  * listed under every community it touches.
  */
+/**
+ * Deduplicate rendered relationship/path lines within a community section
+ * before writing to markdown.
+ *
+ * Multiple workers (graph_hop, find_paths, predicate_scan) can surface the
+ * same triple from different angles — e.g. graph_hop traversing from entity A
+ * reaches (A)-[r]->(B), and predicate_scan anchored on r's type also returns
+ * (A)-[r]->(B). resultKey deduplicates at the JSON-result level before
+ * ranking, but two results can have different keys (different chunk_ids,
+ * different path shapes) yet render to the exact same relationship line.
+ * This pass removes those rendered duplicates so the synthesizer never sees
+ * the same triple written twice in the markdown.
+ *
+ * Operates on the already-rendered strings (after renderRelationshipLine /
+ * renderPathLine), not on the raw result objects, so it catches collisions
+ * across result shapes (a triple and a 1-hop path that happen to describe
+ * the same edge both render to "A -> (pred) -> B").
+ */
+function deduplicateRelationshipLines(lines: string[]): string[] {
+  const seen = new Set<string>();
+  return lines.filter((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return true; // preserve blank separator lines
+    if (seen.has(trimmed)) return false;
+    seen.add(trimmed);
+    return true;
+  });
+}
+
 async function writeAggregatedFile(
   ranked: ScoredItem[],
   userQuery: string,
@@ -809,11 +838,15 @@ async function writeAggregatedFile(
     const canonicalLinkLinesAcc: string[] = [];
     const seenCanonicalPairs = new Set<string>();
 
+    const relLines: string[] = [];
     for (const result of results) {
       let relLine = renderRelationshipLine(result);
       if (relLine === null) relLine = renderPathLine(result);
-      if (relLine) lines.push(relLine);
+      if (relLine) relLines.push(relLine);
+    }
+    for (const line of deduplicateRelationshipLines(relLines)) lines.push(line);
 
+    for (const result of results) {
       for (const linkLine of canonicalLinkLines(result, entityDetails, predicateDetails)) {
         if (!seenCanonicalPairs.has(linkLine)) {
           seenCanonicalPairs.add(linkLine);
