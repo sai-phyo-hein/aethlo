@@ -1,4 +1,4 @@
-# Athelo Community Intelligence Platform
+# Athelo: Community Intelligence Platform
 
 A modern web application for querying and reasoning over knowledge graphs using multi-agent AI systems.
 
