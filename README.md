@@ -64,8 +64,8 @@ Replace `YOUR_ACCOUNT_ID` with your AWS account ID (find it with: `aws sts get-c
 1. **Clone the repository**
 
 ```bash
-git clone https://github.com/sai-phyo-hein/cmu-comm-intelligence.git
-cd cmu-comm-intelligence
+git clone https://github.com/sai-phyo-hein/aethlo.git
+cd aethlo
 ```
 
 2. **Install frontend dependencies**
@@ -90,7 +90,7 @@ Replace the placeholder values with your actual credentials. See `amplify/.env.e
 4. **Build the SST Lambda function**
 
 ```bash
-cd cmu-comm-intelligence
+cd aethlo
 AWS_PROFILE=<name> npx sst deploy --stage <stack_name e.g. staging>
 ```
 
