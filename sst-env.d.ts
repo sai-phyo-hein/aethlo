@@ -20,6 +20,11 @@ declare module "sst" {
       "name": string
       "type": "sst.aws.Dynamo"
     }
+    "UserAdmin": {
+      "name": string
+      "type": "sst.aws.Function"
+      "url": string
+    }
   }
 }
 
