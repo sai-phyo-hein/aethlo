@@ -2,9 +2,12 @@ import { Button } from "@/components/ui/button";
 import { Moon, Sun } from "lucide-react";
 import { useTheme } from "../../contexts/ThemeContext";
 import { LanguageSwitcher } from "./language-switcher";
+import { AdminSettings } from "./admin-settings";
+import { useAuthUser } from "@/contexts/AuthUserContext";
 
 export const NavTopBar = () => {
   const { theme, toggleTheme } = useTheme();
+  const user = useAuthUser();
 
   return (
     <nav className="flex flex-row items-center justify-between px-4 py-3 w-full border-b bg-white border-zinc-200 dark:bg-zinc-900 dark:border-zinc-800">
@@ -25,6 +28,8 @@ export const NavTopBar = () => {
           {theme === "light" ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
         </Button>
         <LanguageSwitcher />
+        {/* Admins only, right-most: settings menu with "Manage Users". */}
+        {user?.isAdmin && <AdminSettings />}
       </div>
     </nav>
   );

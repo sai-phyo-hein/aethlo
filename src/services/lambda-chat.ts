@@ -1,4 +1,18 @@
+import { fetchAuthSession } from "aws-amplify/auth";
 import { LAMBDA_URLS } from "../lambdaBackendUrls";
+
+/**
+ * Headers for every backend call: the signed-in user's Cognito ID token. The
+ * Lambdas verify it and take the userId from it, so each user only ever sees
+ * and writes their own chat sessions. fetchAuthSession refreshes an expired
+ * token on its own.
+ */
+export const authHeaders = async (): Promise<Record<string, string>> => {
+  const { tokens } = await fetchAuthSession();
+  const idToken = tokens?.idToken?.toString();
+  if (!idToken) throw new Error("Not signed in");
+  return { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` };
+};
 
 export interface ChatTurn {
   role: "user" | "assistant";
@@ -50,7 +64,7 @@ export interface ChatTurnRow {
 export const listChatSessions = async (): Promise<SessionMeta[]> => {
   const res = await fetch(LAMBDA_URLS.chatHistory, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: await authHeaders(),
     body: JSON.stringify({ action: "list" }),
   });
   if (!res.ok) throw new Error(`listChatSessions failed: ${res.status}`);
@@ -67,7 +81,7 @@ export const loadChatSession = async (
 ): Promise<ChatTurnRow[]> => {
   const res = await fetch(LAMBDA_URLS.chatHistory, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: await authHeaders(),
     body: JSON.stringify({ action: "load", chatSessionId }),
   });
   if (!res.ok) throw new Error(`loadChatSession failed: ${res.status}`);
@@ -84,7 +98,7 @@ export const deleteChatSession = async (
 ): Promise<void> => {
   const res = await fetch(LAMBDA_URLS.chatHistory, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: await authHeaders(),
     body: JSON.stringify({ action: "delete", chatSessionId }),
   });
   if (!res.ok) throw new Error(`deleteChatSession failed: ${res.status}`);
@@ -104,7 +118,7 @@ export const fetchEvidence = async (
 ): Promise<string> => {
   const res = await fetch(LAMBDA_URLS.chatHistory, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: await authHeaders(),
     body: JSON.stringify({ action: "evidence", chatSessionId, chatTime }),
   });
   if (!res.ok) {
@@ -126,7 +140,7 @@ export const callLambdaChatHandler = async (
   try {
     response = await fetch(functionUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: await authHeaders(),
       body: JSON.stringify(request),
     });
   } catch (err) {

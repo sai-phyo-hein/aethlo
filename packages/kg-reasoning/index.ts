@@ -6,12 +6,14 @@ import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { runMultiAgentWorkflow } from "./workflows/multi-agent-workflow";
 import { resetInvocationCache, getReasoningLLM } from "./utils/model-setup";
 import type { ChatTurn, PreviousTurnContext } from "./workflows/state";
+import { getCaller } from "./auth";
 
 
 interface CallerEvent {
     body: string;
     request_id: string;
     isBase64Encoded: boolean;
+    headers?: Record<string, string | undefined>;
 }
 
 interface HttpResponseStream {
@@ -87,6 +89,9 @@ const DIGEST_CHAT_TIME = "0000_digest";
 interface RawChatRow {
     chatSessionId: string;
     chatTime: string;
+    // Cognito `sub` of the session's owner. On every real turn row written
+    // since sign-in was added; absent on the digest row and on older rows.
+    userId?: string;
     userInput?: string;
     aiAnswer?: string;
     aggregatedS3Path?: string;
@@ -286,12 +291,30 @@ function rowsToVerbatimTurns(rows: RawChatRow[]): ChatTurn[] {
     return turns;
 }
 
+/** Ends the stream with one NDJSON error line and the given HTTP status. */
+function endWithError(stream: HttpResponseStream, statusCode: number, message: string): void {
+    const out = awslambda.HttpResponseStream.from(stream, {
+        statusCode,
+        headers: { "Content-Type": "application/x-ndjson" },
+    });
+    out.write(JSON.stringify({ type: "error", message }) + "\n");
+    out.end();
+}
+
 // @ts-ignore - awslambda is provided by the AWS runtime
 export const handler = awslambda.streamifyResponse(
     async (event: CallerEvent, responseStream: HttpResponseStream, _context: Context) => {
         // Clear per-invocation secret cache so each request fetches fresh keys
         // from AWS Secrets Manager (clients are still reused if key unchanged).
         resetInvocationCache();
+
+        // Only signed-in users may chat. Verified from the Cognito ID token,
+        // never from the request body.
+        const caller = await getCaller(event.headers);
+        if (!caller) {
+            endWithError(responseStream, 401, "Unauthorized");
+            return;
+        }
 
         const body = event.isBase64Encoded
             ? JSON.parse(Buffer.from(event.body, "base64").toString("utf-8"))
@@ -328,15 +351,23 @@ export const handler = awslambda.streamifyResponse(
         // chatHistoryPromise param) — so history is never silently
         // dropped, it's just no longer pure upfront latency before the
         // workflow even starts.
-        const chatHistoryPromise = fetchChatContext(chatSessionId);
-
+        //
+        // Started only AFTER the ownership check below, so nothing (not even
+        // a digest summarization) runs on a session the caller doesn't own.
+        //
         // Separate, small, FAST query — the last 5 real turns, AWAITED
-        // here (unlike chatHistoryPromise above) because the classify+
-        // expand pre-step needs this BEFORE deciding whether to run the
-        // retrieval pipeline at all. This is a different query than
-        // chatHistoryPromise's 15-turn+digest fetch and does not block on
-        // or share a round trip with it.
+        // here (unlike chatHistoryPromise) because the classify+expand
+        // pre-step needs this BEFORE deciding whether to run the retrieval
+        // pipeline at all. It doubles as the ownership check: every real
+        // turn of a session carries its owner's userId, so a session that
+        // already has turns must belong to the caller. Rows without a userId
+        // predate sign-in and belong to nobody, so they are refused too.
         const classifyLookbackRows = await fetchClassifyLookback(chatSessionId);
+        if (classifyLookbackRows.some((r) => r.userId !== caller.userId)) {
+            endWithError(responseStream, 403, "Forbidden");
+            return;
+        }
+        const chatHistoryPromise = fetchChatContext(chatSessionId);
 
         const metadata = {
             statusCode: 200,
@@ -490,6 +521,9 @@ export const handler = awslambda.streamifyResponse(
             // material backed this turn's answer, not just extracted term names.
             await persistChatTurn({
                 chatSessionId,
+                // Owner of the turn: partitions sessions per user (the
+                // ChatHistory list reads the table's byUser index).
+                userId: caller.userId,
                 // finalState.chatTime is the SAME value generated upfront
                 // (threaded through state) — falls back to the local
                 // chatTime variable only if something cleared it

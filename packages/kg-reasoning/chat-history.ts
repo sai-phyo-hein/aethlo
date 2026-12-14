@@ -1,6 +1,7 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, ScanCommand, QueryCommand, BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, QueryCommand, BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
+import { getCaller } from "./auth";
 
 // Read API for the ChatMessages log. Non-streaming (buffered Function URL),
 // unlike the streaming ChatHandler. SST externalizes @aws-sdk/*, so the Lambda
@@ -27,6 +28,7 @@ function isDigestRow(row: { chatTime?: unknown }): boolean {
 
 interface FunctionUrlEvent {
     body: string | null;
+    headers?: Record<string, string | undefined>;
     isBase64Encoded?: boolean;
     requestContext?: { http?: { method?: string } };
 }
@@ -66,21 +68,67 @@ function json(statusCode: number, payload: unknown) {
     return { statusCode, headers: CORS_HEADERS, body: JSON.stringify(payload) };
 }
 
+// GSI on the ChatMessages table: hash userId, range chatTime (sst.config.ts).
+// Sparse: only real turn rows carry userId, so the digest row never shows up.
+const USER_INDEX = process.env.CHAT_USER_INDEX || "byUser";
+
 /**
- * Scan the whole table, following pagination. O(table size) RCUs per call —
- * fine while the log is small; needs a session-indexed metadata view at scale.
+ * All of one user's turn rows, via the byUser index, following pagination.
+ * Replaces the old whole-table Scan: cost now grows with this user's history
+ * only, and other users' sessions are never read.
  */
-async function scanAll(tableName: string): Promise<Record<string, unknown>[]> {
+async function queryUserRows(tableName: string, userId: string): Promise<Record<string, unknown>[]> {
     const items: Record<string, unknown>[] = [];
     let lastKey: Record<string, unknown> | undefined;
     do {
         const res = await ddb.send(
-            new ScanCommand({ TableName: tableName, ExclusiveStartKey: lastKey })
+            new QueryCommand({
+                TableName: tableName,
+                IndexName: USER_INDEX,
+                KeyConditionExpression: "userId = :uid",
+                ExpressionAttributeValues: { ":uid": userId },
+                ProjectionExpression: "chatSessionId, chatTime, userInput",
+                ExclusiveStartKey: lastKey,
+            })
         );
         if (res.Items) items.push(...(res.Items as Record<string, unknown>[]));
         lastKey = res.LastEvaluatedKey as Record<string, unknown> | undefined;
     } while (lastKey);
     return items;
+}
+
+/** Keys (and owner) of every row of one session, digest row included. */
+async function querySessionKeys(
+    tableName: string,
+    sid: string
+): Promise<{ chatSessionId: string; chatTime: string; userId?: string }[]> {
+    const items: { chatSessionId: string; chatTime: string; userId?: string }[] = [];
+    let lastKey: Record<string, unknown> | undefined;
+    do {
+        const res = await ddb.send(
+            new QueryCommand({
+                TableName: tableName,
+                KeyConditionExpression: "chatSessionId = :sid",
+                ProjectionExpression: "chatSessionId, chatTime, userId",
+                ExpressionAttributeValues: { ":sid": sid },
+                ExclusiveStartKey: lastKey,
+            })
+        );
+        items.push(...((res.Items ?? []) as typeof items));
+        lastKey = res.LastEvaluatedKey as Record<string, unknown> | undefined;
+    } while (lastKey);
+    return items;
+}
+
+/**
+ * True when every real turn of the session belongs to userId. A session with
+ * no real turns counts as not owned. Rows without a userId predate sign-in and
+ * belong to nobody. Callers answer "not owned" exactly like "not found", so
+ * nobody can learn that someone else's session id exists.
+ */
+function ownedBy(rows: { chatTime?: unknown; userId?: unknown }[], userId: string): boolean {
+    const real = rows.filter((r) => !isDigestRow(r));
+    return real.length > 0 && real.every((r) => r.userId === userId);
 }
 
 /** Group raw rows into one summary per chatSessionId, newest session first. */
@@ -126,11 +174,15 @@ export const handler = async (event: FunctionUrlEvent) => {
         return json(400, { error: "Invalid JSON body" });
     }
 
+    // Every action is per user: verified from the Cognito ID token.
+    const caller = await getCaller(event.headers);
+    if (!caller) return json(401, { error: "Unauthorized" });
+
     try {
         const action = body.action;
 
         if (action === "list") {
-            const rows = await scanAll(tableName);
+            const rows = await queryUserRows(tableName, caller.userId);
             return json(200, { sessions: groupSessions(rows) });
         }
 
@@ -147,6 +199,9 @@ export const handler = async (event: FunctionUrlEvent) => {
                     ScanIndexForward: true, // oldest turn first
                 })
             );
+            // A brand-new session (no turns yet) loads as empty; someone
+            // else's session also loads as empty, revealing nothing.
+            if (!ownedBy(res.Items ?? [], caller.userId)) return json(200, { turns: [] });
             const turns: ChatTurnRow[] = (res.Items ?? [])
                 .filter((it) => !isDigestRow(it))
                 .map((it) => ({
@@ -175,6 +230,9 @@ export const handler = async (event: FunctionUrlEvent) => {
             const bucket = process.env.AGGREGATED_RESULTS_BUCKET;
             if (!bucket) return json(500, { error: "AGGREGATED_RESULTS_BUCKET not set" });
             const key = `${sid}/${ct}.md`;
+            if (!ownedBy(await querySessionKeys(tableName, sid), caller.userId)) {
+                return json(404, { error: "Evidence not found", key });
+            }
             try {
                 const obj = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
                 const b = obj.Body as any;
@@ -203,20 +261,11 @@ export const handler = async (event: FunctionUrlEvent) => {
             if (typeof sid !== "string" || !sid) {
                 return json(400, { error: "chatSessionId required" });
             }
-            // Query every turn in the session (hash = chatSessionId). The range
-            // key (chatTime) is required for a DeleteRequest, so fetch it too.
-            const queried = await ddb.send(
-                new QueryCommand({
-                    TableName: tableName,
-                    KeyConditionExpression: "chatSessionId = :sid",
-                    ProjectionExpression: "chatSessionId, chatTime",
-                    ExpressionAttributeValues: { ":sid": sid },
-                })
-            );
-            const items = (queried.Items ?? []) as {
-                chatSessionId: string;
-                chatTime: string;
-            }[];
+            // Query every row in the session (hash = chatSessionId), digest
+            // row included. The range key (chatTime) is required for a
+            // DeleteRequest, and userId for the ownership check.
+            const items = await querySessionKeys(tableName, sid);
+            if (!ownedBy(items, caller.userId)) return json(200, { deleted: 0 });
             // BatchWriteCommand takes at most 25 request items per call.
             for (let i = 0; i < items.length; i += 25) {
                 const batch = items.slice(i, i + 25);

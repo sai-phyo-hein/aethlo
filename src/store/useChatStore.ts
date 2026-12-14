@@ -77,6 +77,8 @@ interface ChatState {
   selectSession: (id: string) => Promise<void>;
   refreshSessions: () => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
+  /** Drop everything of the signed-in user (call on sign-out / user switch). */
+  resetForSignOut: () => void;
 
   // Evidence dialog: the chatTime (= assistant message id) of the turn whose
   // aggregated S3 file to show. null = dialog closed.
@@ -150,6 +152,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
       console.error("[ChatStore] Failed to delete session:", e);
     }
   },
+
+  resetForSignOut: () =>
+    set({
+      sessions: [],
+      currentSessionId: crypto.randomUUID(),
+      messages: [buildGreeting()],
+      isLoadingSession: false,
+      chatProcessing: false,
+      evidenceMessageId: null,
+    }),
 
   evidenceMessageId: null,
   openEvidence: (messageId) => set({ evidenceMessageId: messageId }),
