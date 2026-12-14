@@ -10,5 +10,5 @@ export const LAMBDA_URLS = {
   chatHistory: 'https://bb6dmyxa67kubv2wapdj3cpaga0ttdpm.lambda-url.ap-southeast-1.on.aws/',
   // Admin-only user whitelist API (UserAdmin), behind the "Manage Users" menu.
   // Populated from .sst/outputs.json["userAdmin"] after `npx sst deploy`.
-  userAdmin: '',
+  userAdmin: 'https://pcshhwla6ecdiih7a2acrkptpu0mcmak.lambda-url.ap-southeast-1.on.aws/',
 };
