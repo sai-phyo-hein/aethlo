@@ -191,5 +191,12 @@
       "CannotChangeSelf": "You can't change your own account here.",
       "UserNotFound": "This user no longer exists. Refresh the list."
     }
+  },
+  "account": {
+    "account": "Account",
+    "signedInAs": "Signed in as",
+    "admin": "Admin",
+    "signOut": "Log out",
+    "signingOut": "Logging out…"
   }
 }

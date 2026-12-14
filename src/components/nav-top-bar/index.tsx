@@ -3,6 +3,7 @@ import { Moon, Sun } from "lucide-react";
 import { useTheme } from "../../contexts/ThemeContext";
 import { LanguageSwitcher } from "./language-switcher";
 import { AdminSettings } from "./admin-settings";
+import { UserMenu } from "./user-menu";
 import { useAuthUser } from "@/contexts/AuthUserContext";
 
 export const NavTopBar = () => {
@@ -28,8 +29,10 @@ export const NavTopBar = () => {
           {theme === "light" ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
         </Button>
         <LanguageSwitcher />
-        {/* Admins only, right-most: settings menu with "Manage Users". */}
+        {/* Admins only: settings menu with "Manage Users". */}
         {user?.isAdmin && <AdminSettings />}
+        {/* Right-most: account email and Log out. */}
+        <UserMenu />
       </div>
     </nav>
   );
