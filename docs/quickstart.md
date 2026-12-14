@@ -62,3 +62,8 @@ aws cognito-idp delete-user-pool --user-pool-id "$USER_POOL_ID" --region ap-sout
 aws sesv2 create-email-identity --email-identity them@example.com --region ap-southeast-1 --profile default-aethlo
 ```
 - users will need to verify their emails
+
+## List users in SES list
+```bash
+aws sesv2 list-email-identities --region ap-southeast-1 --profile default-aethlo
+```
