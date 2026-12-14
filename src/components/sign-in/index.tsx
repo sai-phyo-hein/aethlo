@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { useTheme } from "@/contexts/ThemeContext";
 import { LanguageSwitcher } from "@/components/nav-top-bar/language-switcher";
 import AethloCutoutLogo from "./aethlo-cutout-logo";
-import { amplifyEmailCodeAuth, errorKey, type EmailCodeAuth } from "./email-code-auth";
+import { amplifyEmailCodeAuth, errorDetail, errorKey, type EmailCodeAuth } from "./email-code-auth";
 
 /**
  * Sign-in page: passwordless, email one-time code (Amplify / Cognito).
@@ -48,6 +48,7 @@ export const SignInPage = ({ onSignedIn, auth = amplifyEmailCodeAuth, codeLength
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(""); // an error key, translated at render so it follows the language
+  const [detail, setDetail] = useState(""); // the raw error, shown when it has no message of its own
   const [wait, setWait] = useState(0);
   const emailRef = useRef<HTMLInputElement>(null);
   const codeRef = useRef<HTMLInputElement>(null);
@@ -71,19 +72,28 @@ export const SignInPage = ({ onSignedIn, auth = amplifyEmailCodeAuth, codeLength
     (step === "code" ? codeRef : emailRef).current?.focus();
   }, [step]);
 
+  /** Show an error: the translated message, plus the raw one if it has no text of its own. */
+  const fail = (step: string, err: unknown) => {
+    console.error(`[Auth] ${step} failed:`, err);
+    const key = errorKey(err);
+    setError(key);
+    setDetail(key === "Unknown" || key === "AuthUserPoolException" ? errorDetail(err) : "");
+  };
+
   const send = async (e?: FormEvent) => {
     e?.preventDefault();
     if (busy) return;
     if (!EMAIL_RE.test(email.trim())) return setError("InvalidEmail");
     setBusy(true);
     setError("");
+    setDetail("");
     try {
       if ((await auth.sendCode(email)) === "done") return onSignedIn();
       setCode("");
       setStep("code");
       setWait(resendAfter);
     } catch (err) {
-      setError(errorKey(err));
+      fail("Sending the code", err);
     } finally {
       setBusy(false);
     }
@@ -94,12 +104,13 @@ export const SignInPage = ({ onSignedIn, auth = amplifyEmailCodeAuth, codeLength
     if (busy || !okLen(value)) return;
     setBusy(true);
     setError("");
+    setDetail("");
     try {
       if (await auth.verifyCode(value)) return onSignedIn();
       setError("CodeMismatchException");
       setCode("");
     } catch (err) {
-      setError(errorKey(err));
+      fail("Checking the code", err);
       setCode("");
       const name = (err as Error)?.name;
       if (name === "NotAuthorizedException" || name === "TooManyFailedAttemptsException") setWait(0);
@@ -112,6 +123,9 @@ export const SignInPage = ({ onSignedIn, auth = amplifyEmailCodeAuth, codeLength
   const errorLine = error && (
     <p id="signin-error" role="alert" className="text-sm text-red-600 dark:text-red-400">
       {t(`auth.errors.${error}`)}
+      {detail && (
+        <span className="mt-1 block break-words font-mono text-xs text-red-500/90 dark:text-red-400/80">{detail}</span>
+      )}
     </p>
   );
 

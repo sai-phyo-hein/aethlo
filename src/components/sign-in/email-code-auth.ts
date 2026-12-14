@@ -48,9 +48,21 @@ export const KNOWN_ERRORS = [
   "TooManyFailedAttemptsException",
   "UserNotConfirmedException",
   "NetworkError",
+  "AuthUserPoolException",
 ] as const;
 
 export const errorKey = (e: unknown): string => {
   const n = (e as Error)?.name;
   return (KNOWN_ERRORS as readonly string[]).includes(n) ? n : "Unknown";
+};
+
+/**
+ * The raw error as "Name: message", shown under the friendly message for
+ * errors without their own text, so they are never swallowed.
+ */
+export const errorDetail = (e: unknown): string => {
+  const err = e as { name?: string; message?: string } | undefined;
+  const name = err?.name || "Error";
+  const message = err?.message || String(e);
+  return message && message !== name ? `${name}: ${message}` : name;
 };
