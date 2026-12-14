@@ -178,6 +178,14 @@ export interface MultiAgentState {
     // never guess at an answer with no retrieved grounding at all.
     isFollowupQuery: boolean;
     skippedRetrieval: boolean;
+    // Which retrieval route answered this turn: "fast" = evidence passages
+    // straight to the synthesizer, "full" = orchestrator/workers/aggregator
+    // graph pipeline, "reuse" = follow-up answered from the previous turn's
+    // content, "clarify" = asked the user a clarifying question instead.
+    retrievalRoute: "fast" | "full" | "reuse" | "clarify";
+    // How the preprocessor resolved community_ids (location string match,
+    // no place named, LLM fallback) — for logging/debug metadata.
+    preprocessor_community_resolution: string;
 
     // ===== PreProcessor Outputs =====
     expandedQuery: string;
@@ -299,6 +307,8 @@ export function createInitialState(params: {
 
         isFollowupQuery: false,
         skippedRetrieval: false,
+        retrievalRoute: "full",
+        preprocessor_community_resolution: "none",
 
         expandedQuery: "",
         preprocessor_evidence_ids: [],
@@ -400,6 +410,7 @@ export function updateStateFromPreprocessor(
         preprocessor_query_type: preprocessorOutput.query_type || "general",
         preprocessor_needs_pathing: preprocessorOutput.needs_pathing || false,
         preprocessor_needs_community: preprocessorOutput.needs_community || false,
+        preprocessor_community_resolution: preprocessorOutput.community_resolution || "none",
         currentStep: "preprocessor_complete",
     };
 }

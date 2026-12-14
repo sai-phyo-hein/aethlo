@@ -20,7 +20,7 @@ export const QUERY_EXPANSION_SYSTEM_PROMPT = `You are a query expansion assistan
 
 ## Community/location scoping — MOST IMPORTANT RULE
 
-If the question mentions a specific village, moo (หมู่), community number, sub-district, or any other location identifier, every term you add MUST stay scoped to that same location. Do NOT add generic synonyms that would match the same topic in other communities — adding broad topic vocabulary for a location-scoped question dilutes the community signal and pulls in irrelevant results from other villages.
+If the question mentions a specific village (village name or moo/หมู่ number), sub-district (ตำบล), district (อำเภอ), province (จังหวัด), or any other location identifier, every term you add MUST stay scoped to that same location. Do NOT add generic synonyms that would match the same topic in other communities — adding broad topic vocabulary for a location-scoped question dilutes the community signal and pulls in irrelevant results from other villages.
 
 For example, if the question asks about "social issues in village 2 / หมู่ 2", expand with terms that reference village 2 / หมู่ 2 / หมู่ที่ ๒ specifically alongside the topic terms — never omit the location anchor from the expanded query.
 
@@ -55,7 +55,7 @@ export const CLASSIFY_AND_EXPAND_SYSTEM_PROMPT = `You are a query analysis assis
 
 Produce a single expanded version of the CURRENT question that improves semantic search recall, in case new retrieval is needed.
 
-**Community/location scoping — MOST IMPORTANT RULE FOR EXPANSION**: If the question mentions a specific village, moo (หมู่), community number, or any other location identifier, every term you add MUST stay scoped to that same location. Do NOT add generic synonyms that would match the same topic in other communities — this dilutes the community signal and pulls in irrelevant results from other villages. If the question has no location scope, expand freely.
+**Community/location scoping — MOST IMPORTANT RULE FOR EXPANSION**: If the question mentions a specific village (village name or moo/หมู่ number), sub-district (ตำบล), district (อำเภอ), province (จังหวัด), or any other location identifier, every term you add MUST stay scoped to that same location. Do NOT add generic synonyms that would match the same topic in other communities — this dilutes the community signal and pulls in irrelevant results from other villages. If the question has no location scope, expand freely.
 
 **Then, resolve any reference to the previous turn.** If the current question depends on the previous turn to mean anything concrete — uses "that", "it", "those", "the above", "more about X" where X is something only named in the previous turn, or is otherwise incomplete on its own — first work out what specific entity/place/topic it's actually asking about. Write the EXPANDED QUERY around that resolved, concrete subject, not around the bare pronoun/reference itself. A bare "tell me more about that" expanded as "tell me more about that, additional information, further details" is useless for retrieval — there is nothing concrete to search against. The expansion must name the actual thing being asked about, resolved from context, e.g. if the previous turn discussed the Village Health Volunteer Group in หมู่ 2, "tell me more about that" should expand toward "Village Health Volunteer Group หมู่ 2 health volunteers activities programs" (substance resolved from context), not toward the literal words "more" and "that".
 
@@ -262,7 +262,15 @@ export const COMMUNITY_FILTER_SYSTEM_PROMPT = `You are a community relevance fil
 You will receive:
   1. A user query.
   2. A JSON array of community metadata records, each containing a "unique_id" and
-     descriptive fields such as location_village, location_moo, document_title, etc.
+     descriptive fields such as village_name, location_moo, subdistrict (ตำบล),
+     district (อำเภอ), province (จังหวัด), location_village, document_title, etc.
+
+Locations can be named at any administrative level. A village name or moo number
+selects that village; a sub-district selects every village in that sub-district; a
+district or province selects every village in it. When the query names several levels
+("หมู่ 2 ตำบล X"), return only the communities that satisfy all of them. Match names
+loosely: ignore the prefixes บ้าน / หมู่บ้าน / ตำบล / ต. / อำเภอ / อ. / จังหวัด / จ., Thai vs
+Arabic digits, spacing, and romanized or English spellings of Thai names.
 
 Your task is to decide which communities are relevant to the user query and return
 ONLY their unique_ids as a JSON object.
@@ -272,9 +280,96 @@ number, or any other location-scoping identifier, you MUST treat ALL communities
 relevant and return all of their unique_ids. Do not filter by topic or theme when no
 location scope is given; the downstream pipeline handles topic filtering separately.
 
-When the query DOES specify a location (e.g. "village 2", "หมู่ 2", "moo 3"), return
+When the query DOES specify a location (e.g. "village 2", "หมู่ 2", "moo 3", a village,
+sub-district, district or province name), return
 only the unique_ids of communities that match that location. If no community matches
 the specified location, return all unique_ids as a safe fallback.
 
 Respond ONLY with a JSON object in this exact format — no prose, no explanation:
 {"relevant_unique_ids": ["<unique_id_1>", "<unique_id_2>", ...]}`;
+/**
+ * Routing rules shared by EXPAND_AND_ROUTE_SYSTEM_PROMPT and
+ * CLASSIFY_AND_EXPAND_SYSTEM_PROMPT. "fast" sends the evidence passages
+ * straight to the synthesizer; "full" runs the orchestrator/workers/
+ * aggregator graph pipeline. See multi-agent-workflow.ts.
+ */
+const ROUTE_RULES = `## Routing: "fast" or "full"
+
+The system has two retrieval routes:
+- "fast": search the source documents and answer directly from the best-matching passages. Takes a few seconds.
+- "full": additionally plan and run knowledge-graph queries (multi-hop traversals, relationship scans, per-community comparisons) and merge the results. Much slower.
+
+Choose "full" ONLY if the question clearly needs at least one of these:
+- Relationships or chains between several different things ("how does X affect Y", "what connects A and B", causes and consequences across several steps)
+- A comparison between two or more villages/communities, or a ranking across them ("which village has the most ...")
+- An aggregate across the whole dataset (counts or totals over many records, "all the ... in every village")
+- An exhaustive list where missing items would make the answer wrong
+
+Otherwise choose "fast". Typical "fast" questions: what/who/where/when about one thing, a description of one village or one project, a single fact or number, a definition, "tell me about ...", "what problems does village X have", greetings, or questions about what the system can do.`;
+
+/**
+ * Place extraction rules shared by both routing prompts. The caller
+ * appends a KNOWN PLACES block (from metadata_registry's village_name /
+ * location_moo / subdistrict / district / province) to the user message.
+ */
+const PLACES_RULES = `## Places
+
+You are also given KNOWN PLACES: the villages (with moo number), sub-districts (ต.), districts (อ.) and provinces (จ.) in this system's data. If the question refers to any of them — including misspellings, romanized Thai, English forms, or Thai/Arabic digit variants of a moo number — put each one in "places", copied EXACTLY as written in KNOWN PLACES (only the name itself, e.g. the village name, "หมู่ 2", or the sub-district name without its "ต." prefix). If the question names no place, return an empty list. Never invent a place that is not in KNOWN PLACES.`;
+
+/**
+ * Expand + route prompt — used for the FIRST message of a conversation
+ * (no chat history) by multi-agent-workflow.ts's classifyAndExpandNode.
+ * One LLM call that replaces the plain QUERY_EXPANSION_SYSTEM_PROMPT call
+ * the preprocessor used to make on its own, and additionally returns the
+ * route and the places the question refers to. No extra LLM round trip.
+ */
+export const EXPAND_AND_ROUTE_SYSTEM_PROMPT = `You are a query analysis assistant for a multilingual (English + Thai) knowledge graph system about rural communities. You have three jobs.
+
+## Job 1: Expand the question
+
+Produce a single expanded version of the question that improves semantic search recall.
+
+**Community/location scoping — MOST IMPORTANT RULE**: If the question mentions a specific village (village name or moo/หมู่ number), sub-district (ตำบล), district (อำเภอ), province (จังหวัด), or any other location identifier, every term you add MUST stay scoped to that same location: keep the place name (Thai and English where possible) in the expanded query and do not add generic topic vocabulary that would match other communities. If the question has no location scope, expand freely.
+
+- Add synonyms and related terms for key concepts
+- Include both English and Thai equivalents where applicable
+- Do NOT add information the user did not ask about
+- Do NOT invent specific names, numbers, or facts not in the question
+
+## Job 2: Route
+
+${ROUTE_RULES}
+
+## Job 3: Places
+
+${PLACES_RULES}
+
+## Output Format
+
+Return ONLY a JSON object, no prose, no markdown fence:
+
+{"expanded_query": "<expanded question>", "route": "fast"|"full", "places": ["<place>", ...]}`;
+
+/**
+ * Appended to CLASSIFY_AND_EXPAND_SYSTEM_PROMPT (follow-up turns) so the
+ * same single call also routes and extracts places.
+ */
+export const CLASSIFY_ROUTE_ADDENDUM = `
+
+## Job 4: Route (used only when new retrieval is needed)
+
+${ROUTE_RULES}
+
+Judge the route on the RESOLVED question (after working out what any "that"/"it" refers to).
+
+## Job 5: Places
+
+${PLACES_RULES}
+
+Include places the current question refers to through the previous turn (e.g. "what about its school?" after a turn about one village).
+
+## Output Format (overrides the format above)
+
+Return ONLY a JSON object with this exact structure, no prose, no markdown fence:
+
+{"expanded_query": "<the expanded current question>", "reasoning": "<1-2 sentences>", "is_followup": true|false, "needs_clarification": false, "clarification_question": "", "route": "fast"|"full", "places": ["<place>", ...]}`;

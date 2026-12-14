@@ -11,12 +11,22 @@ import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { OrchestratorAgent } from "../agents/orchestrator";
 import { SynthesizerAgent } from "../agents/synthesizer";
 import { WorkerAgent } from "../agents/worker";
-import { PreProcessor } from "../agents/preprocessor";
-import { aggregateResults } from "../agents/aggregator";
+import {
+    PreProcessor,
+    PreProcessorRunOptions,
+    RetrievalRoute,
+    getCommunityMetadataCached,
+} from "../agents/preprocessor";
+import { aggregateResults, writeEvidenceOnlyFile } from "../agents/aggregator";
+import { toCommunityLocations, knownPlacesSummary } from "../agents/location-resolver";
 import { setMarkdownManager } from "../agents/tools/markdown-tools";
 import { uploadAggregatedFile, fetchAggregatedFile } from "../agents/tools/aggregator-store";
 import { getReasoningLLM } from "../utils/model-setup";
-import { CLASSIFY_AND_EXPAND_SYSTEM_PROMPT } from "../prompts/preprocessor-prompts";
+import {
+    CLASSIFY_AND_EXPAND_SYSTEM_PROMPT,
+    CLASSIFY_ROUTE_ADDENDUM,
+    EXPAND_AND_ROUTE_SYSTEM_PROMPT,
+} from "../prompts/preprocessor-prompts";
 import {
     MultiAgentState,
     ChatTurn,
@@ -156,6 +166,83 @@ interface ClassifyAndExpandResult {
     needsClarification?: boolean;
     /** The clarifying question to surface to the user when needsClarification is true. */
     clarificationQuestion?: string;
+    /** "fast" = answer from evidence passages; "full" = graph pipeline. */
+    route: RetrievalRoute;
+    /** Registry place names the question refers to (router's normalization). */
+    places: string[];
+}
+
+/** FAST_PATH=off (or false/0) forces every question through the full pipeline. */
+function fastPathEnabled(): boolean {
+    const v = (process.env.FAST_PATH || "on").toLowerCase();
+    return !["off", "false", "0", "no"].includes(v);
+}
+
+function parseRoute(v: unknown): RetrievalRoute {
+    return v === "fast" && fastPathEnabled() ? "fast" : "full";
+}
+
+function parsePlaces(v: unknown): string[] {
+    return Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()).slice(0, 10) : [];
+}
+
+function parseJsonLoose(raw: string): any | null {
+    const fenceMatch = raw.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
+    let jsonText = fenceMatch ? fenceMatch[1] : raw.trim();
+    if (!fenceMatch) {
+        const first = jsonText.indexOf("{");
+        const last = jsonText.lastIndexOf("}");
+        if (first >= 0 && last > first) jsonText = jsonText.slice(first, last + 1);
+    }
+    try {
+        return JSON.parse(jsonText);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * First message of a conversation: ONE LLM call that expands the query
+ * (the job the preprocessor's own expansion call used to do), routes it
+ * fast/full, and maps place mentions to registry spellings. Replaces that
+ * expansion call, so routing adds no extra round trip.
+ *
+ * Any failure returns an empty expansion and route "full" — the
+ * preprocessor then expands on its own exactly as before.
+ */
+async function expandAndRoute(
+    userQuery: string,
+    knownPlaces: string,
+    llmProvider: string,
+    llmModelPreprocessor: string
+): Promise<ClassifyAndExpandResult> {
+    try {
+        const llm = await getReasoningLLM(llmProvider, llmModelPreprocessor, 0.3);
+        const response = await llm.invoke([
+            new SystemMessage({ content: EXPAND_AND_ROUTE_SYSTEM_PROMPT }),
+            new HumanMessage({
+                content:
+                    `KNOWN PLACES:\n${knownPlaces || "(none listed)"}\n\n` +
+                    `QUESTION: ${userQuery}`,
+            }),
+        ]);
+        const parsed = parseJsonLoose((response.content as string) || "");
+        if (!parsed) {
+            console.warn("[ExpandAndRoute] Failed to parse JSON response, defaulting to full pipeline");
+            return { expandedQuery: "", isFollowupQuery: false, route: "full", places: [] };
+        }
+        const result: ClassifyAndExpandResult = {
+            expandedQuery: typeof parsed.expanded_query === "string" ? parsed.expanded_query : "",
+            isFollowupQuery: false,
+            route: parseRoute(parsed.route),
+            places: parsePlaces(parsed.places),
+        };
+        console.log(`[ExpandAndRoute] route=${result.route} places=${JSON.stringify(result.places)}`);
+        return result;
+    } catch (error) {
+        console.error("[ExpandAndRoute] Failed, defaulting to full pipeline:", error);
+        return { expandedQuery: "", isFollowupQuery: false, route: "full", places: [] };
+    }
 }
 
 /**
@@ -191,12 +278,12 @@ async function classifyAndExpandNode(
     userQuery: string,
     previousTurns: PreviousTurnContext[],
     llmProvider: string,
-    llmModelPreprocessor: string
+    llmModelPreprocessor: string,
+    knownPlaces: string = ""
 ): Promise<ClassifyAndExpandResult> {
     if (!previousTurns.length) {
-        // Nothing to be a follow-up of — let preprocessor.ts do its own
-        // plain expansion as before.
-        return { expandedQuery: "", isFollowupQuery: false };
+        // Nothing to be a follow-up of — expand + route in one call.
+        return expandAndRoute(userQuery, knownPlaces, llmProvider, llmModelPreprocessor);
     }
 
     const mostRecentTurn = previousTurns[0]; // fetchClassifyLookback returns newest-first
@@ -207,9 +294,10 @@ async function classifyAndExpandNode(
     try {
         const llm = await getReasoningLLM(llmProvider, llmModelPreprocessor, 0.1);
         const messages = [
-            new SystemMessage({ content: CLASSIFY_AND_EXPAND_SYSTEM_PROMPT }),
+            new SystemMessage({ content: CLASSIFY_AND_EXPAND_SYSTEM_PROMPT + CLASSIFY_ROUTE_ADDENDUM }),
             new HumanMessage({
                 content:
+                    `KNOWN PLACES:\n${knownPlaces || "(none listed)"}\n\n` +
                     `PREVIOUS TURN(S) (most recent first):\n${previousTurnSummary}\n\n` +
                     `CURRENT QUESTION: ${userQuery}`,
             }),
@@ -223,6 +311,8 @@ async function classifyAndExpandNode(
             is_followup?: boolean;
             needs_clarification?: boolean;
             clarification_question?: string;
+            route?: string;
+            places?: string[];
         } | null = null;
         const fenceMatch = raw.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
         const jsonText = fenceMatch ? fenceMatch[1] : raw.trim();
@@ -250,14 +340,18 @@ async function classifyAndExpandNode(
             console.log(`[ClassifyAndExpand] Clarification needed: "${clarificationQuestion}"`);
         }
 
-        return { expandedQuery, isFollowupQuery, reusableAggregatedS3Path, needsClarification, clarificationQuestion };
+        const route = parseRoute(parsed?.route);
+        const places = parsePlaces(parsed?.places);
+        console.log(`[ClassifyAndExpand] followup=${isFollowupQuery} route=${route} places=${JSON.stringify(places)}`);
+
+        return { expandedQuery, isFollowupQuery, reusableAggregatedS3Path, needsClarification, clarificationQuestion, route, places };
     } catch (error) {
         // Non-fatal — any failure here just means "treat as a new
         // question, run the full pipeline", never a thrown error that
         // would break the request. Classification is purely an
         // optimization; its failure must not affect correctness.
         console.error("[ClassifyAndExpand] Failed, defaulting to full pipeline:", error);
-        return { expandedQuery: "", isFollowupQuery: false };
+        return { expandedQuery: "", isFollowupQuery: false, route: "full", places: [] };
     }
 }
 
@@ -278,7 +372,8 @@ async function classifyAndExpandNode(
 export async function preprocessorNode(
     state: MultiAgentState,
     streamCallback?: StreamCallback,
-    preExpandedQuery?: string
+    preExpandedQuery?: string,
+    options: PreProcessorRunOptions = {}
 ): Promise<MultiAgentState> {
 
     await streamCallback?.({
@@ -295,7 +390,7 @@ export async function preprocessorNode(
             process.env.PREPROCESSING_MODEL || process.env.WORKER_MODEL || "gpt-4o-mini"
         );
 
-        const result = await preprocessor.run(updatedState.userQuery, preExpandedQuery);
+        const result = await preprocessor.run(updatedState.userQuery, preExpandedQuery, options);
         updatedState = updateStateFromPreprocessor(updatedState, result);
 
         console.log(`\n  ✅ Pre-processor complete:\n     - Query type: ${updatedState.preprocessor_query_type}\n     - Entity IDs: ${updatedState.preprocessor_entity_ids.length}\n     - Predicate IDs: ${updatedState.preprocessor_predicate_ids.length}\n     - Community IDs: ${updatedState.preprocessor_community_ids.length}\n     - Needs pathing: ${updatedState.preprocessor_needs_pathing}\n     - Needs community: ${updatedState.preprocessor_needs_community}`);
@@ -1102,11 +1197,23 @@ export async function runMultiAgentWorkflow(params: {
 
     // ---- Classify + expand pre-step (runs BEFORE preprocessor, before
     // any retrieval) ----
+    // Known places for the router prompt, from metadata_registry's
+    // village_name / location_moo / subdistrict / district / province.
+    // Cached per warm container (see getCommunityMetadataCached), so this
+    // is normally free; the preprocessor reuses the same cached records.
+    let knownPlaces = "";
+    try {
+        knownPlaces = knownPlacesSummary(toCommunityLocations(await getCommunityMetadataCached()));
+    } catch (e) {
+        console.warn(`[Workflow] Could not load community metadata for routing: ${e}`);
+    }
+
     const classifyResult = await classifyAndExpandNode(
         params.userQuery,
         params.previousTurns || [],
         llmProvider,
-        llmModelPreprocessor
+        llmModelPreprocessor,
+        knownPlaces
     );
     state = { ...state, isFollowupQuery: classifyResult.isFollowupQuery };
 
@@ -1124,6 +1231,7 @@ export async function runMultiAgentWorkflow(params: {
             ...state,
             finalAnswer: classifyResult.clarificationQuestion,
             synthesisQuality: "clarification",
+            retrievalRoute: "clarify",
             currentStep: "complete",
             status: "success",
             completedAt: new Date().toISOString(),
@@ -1164,6 +1272,7 @@ export async function runMultiAgentWorkflow(params: {
             state = {
                 ...state,
                 skippedRetrieval: true,
+                retrievalRoute: "reuse",
                 aggregatedFilepath: reusedFilepath,
                 // This turn produced no NEW aggregated content of its
                 // own — aggregatedS3Path stays null, so persistChatTurn
@@ -1209,15 +1318,93 @@ export async function runMultiAgentWorkflow(params: {
         // request on a fetch failure, just pay the retrieval cost again.
     }
 
+    // ---- Fast path: simple question -> evidence passages -> synthesizer ----
+    // The router judged the question answerable from source passages
+    // alone. The preprocessor runs in "fast" mode (location-scoped evidence
+    // search, chunk ranking, S3 fetch — no Stage A/B, no canonical lookup),
+    // and orchestrator/workers/aggregator are skipped entirely. The
+    // passages are written in the aggregator's file format, so the
+    // synthesizer and next turn's follow-up reuse work unchanged.
+    let preprocessorDone = false;
+    if (classifyResult.route === "fast") {
+        await params.streamCallback?.({
+            type: "node_complete",
+            node: "classify",
+            message: "Simple question — answering from the source documents directly",
+            details: { outcome: "fast" },
+        });
+
+        state = await preprocessorNode(
+            state,
+            params.streamCallback,
+            classifyResult.expandedQuery || undefined,
+            { route: "fast", placeHints: classifyResult.places }
+        );
+
+        if (state.preprocessor_chunk_ids.length > 0) {
+            const os = await import("os");
+            const written = await writeEvidenceOnlyFile(
+                state.userQuery,
+                state.preprocessor_chunk_ids,
+                state.preprocessor_chunk_texts,
+                state.preprocessor_chunk_details,
+                state.preprocessor_community_labels,
+                state.requestId ? `/tmp/${state.requestId}/query_results` : os.tmpdir()
+            );
+
+            if (written.filepath) {
+                state = {
+                    ...state,
+                    retrievalRoute: "fast",
+                    aggregatedFilepath: written.filepath,
+                    aggregatedResultCount: written.passageCount,
+                    currentStep: "aggregator_complete",
+                };
+
+                // Persist for follow-up reuse, in parallel with synthesis
+                // (the upload must not add to this turn's latency).
+                const uploadPromise =
+                    state.chatSessionId && state.chatTime
+                        ? uploadAggregatedFile(written.filepath, state.chatSessionId, state.chatTime).catch((e) => {
+                              console.warn(`[Workflow] Fast-path S3 upload failed: ${e}`);
+                              return null;
+                          })
+                        : Promise.resolve(null);
+
+                state = await synthesizerNode(state, params.streamCallback, params.chatHistoryPromise);
+                const s3Key = await uploadPromise;
+                if (s3Key) state = { ...state, aggregatedS3Path: s3Key };
+
+                console.log(
+                    `📊 WORKFLOW SUMMARY (fast path)\nStatus: ${state.status}\n` +
+                    `Execution time: ${state.executionTimeSeconds?.toFixed(2) || 0}s\n` +
+                    `Passages: ${written.passageCount}\nCommunity resolution: ${state.preprocessor_community_resolution}`
+                );
+                return state;
+            }
+        }
+
+        // Nothing usable from the fast route. If evidence search itself
+        // found nothing, the full preprocessor would find nothing either —
+        // keep this state and go straight to the orchestrator (its own
+        // fallback search). Otherwise re-run the preprocessor in full mode.
+        console.log("[Workflow] Fast path produced no passages — falling back to full pipeline");
+        preprocessorDone = state.preprocessor_evidence_ids.length === 0;
+    }
+
     // ---- Normal full-pipeline path ----
     // Execute preprocessor — passes the pre-expanded query from the
     // classify step (if the classify call succeeded and chat history
     // existed) so preprocessor.ts skips its own redundant expansion call.
-    state = await preprocessorNode(
-        state,
-        params.streamCallback,
-        classifyResult.expandedQuery || undefined
-    );
+    state = { ...state, retrievalRoute: "full" };
+    if (!preprocessorDone) {
+        state = await preprocessorNode(
+            state,
+            params.streamCallback,
+            classifyResult.expandedQuery || state.expandedQuery || undefined,
+            { route: "full", placeHints: classifyResult.places }
+        );
+    }
 
     // Execute orchestrator
     state = await orchestratorNode(state, params.streamCallback);

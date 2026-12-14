@@ -347,10 +347,20 @@ class QdrantToolsManager {
     async searchEvidence(
         queryTexts: string[],
         limit: number = 5,
-        threshold: number = 0.7
+        threshold: number = 0.7,
+        communityIds?: string[]
     ): Promise<EvidenceResult[]> {
         await this.ensureInitialized();
         if (!queryTexts.length) return [];
+
+        // Optional community scope, applied INSIDE the vector search (and
+        // each hybrid prefetch) rather than after it — so a question about
+        // one village gets the top `limit` passages from that village,
+        // instead of the global top `limit` with most of them later thrown
+        // away by the preprocessor's community gate.
+        const communityFilter = communityIds && communityIds.length
+            ? { must: [{ key: "community_id", match: { any: communityIds } }] }
+            : undefined;
 
         const specs = await this.loadRegistrySpecs();
         const spec = specs["evidence_registry"];
@@ -408,13 +418,19 @@ class QdrantToolsManager {
                         const sparseValues  = sparseIndices.map(id => tf[id]);
 
                         const prefetch: any[] = [
-                            { query: task.embedding, using: task.denseName, limit: limit * 4 },
+                            {
+                                query: task.embedding,
+                                using: task.denseName,
+                                limit: limit * 4,
+                                ...(communityFilter ? { filter: communityFilter } : {}),
+                            },
                         ];
                         if (sparseIndices.length > 0) {
                             prefetch.push({
                                 query: { indices: sparseIndices, values: sparseValues },
                                 using: sparseName,
                                 limit: limit * 4,
+                                ...(communityFilter ? { filter: communityFilter } : {}),
                             });
                         }
                         const searchResults = await this.client!.query(collection, {
@@ -422,6 +438,7 @@ class QdrantToolsManager {
                             query: { fusion: "rrf" },
                             limit,
                             with_payload: true,
+                            ...(communityFilter ? { filter: communityFilter } : {}),
                         });
                         // RRF fusion scores are rank-based (typically 0.01–0.03),
                         // not cosine similarities — skip threshold filtering so
@@ -447,6 +464,7 @@ class QdrantToolsManager {
                         using: task.denseName,
                         limit,
                         with_payload: true,
+                        ...(communityFilter ? { filter: communityFilter } : {}),
                     });
                     return { queryText: task.queryText, points: searchResults.points || [], isRrf: false };
                 } catch (denseError) {

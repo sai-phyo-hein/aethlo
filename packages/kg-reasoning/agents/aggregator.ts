@@ -1090,3 +1090,72 @@ async function writeAggregatedFile(
 
   return filepath;
 }
+/**
+ * FAST ROUTE writer: render the preprocessor's evidence passages into the
+ * same community-grouped file format writeAggregatedFile produces, with no
+ * graph results — so the synthesizer (and the follow-up reuse path, which
+ * uploads this file to S3) work unchanged.
+ *
+ * Communities are ordered by their best passage score. Within a community,
+ * passages are ordered by score; a chunk whose S3 text is missing falls
+ * back to its evidence quote, so one failed S3 read never empties a
+ * section. Same 8000-char per-community cap as the full route.
+ *
+ * Returns null when there is nothing to write (the synthesizer then gives
+ * its normal no-results answer).
+ */
+export async function writeEvidenceOnlyFile(
+  userQuery: string,
+  chunkIds: string[],
+  chunkTexts: Record<string, ChunkTextEntry>,
+  chunkDetails: Record<string, ChunkDetailEntry>,
+  communityLabels: Record<string, string> = {},
+  outputDir?: string
+): Promise<{ filepath: string | null; passageCount: number }> {
+  const byCommunity: Record<string, { id: string; score: number; text: string }[]> = {};
+  for (const id of chunkIds) {
+    const detail = chunkDetails[id];
+    const entry = chunkTexts[id];
+    const cid = entry?.community_id || detail?.community_id || "unknown";
+    const text = (entry && !entry.error && entry.text?.trim()) ? entry.text.trim() : (detail?.quote || "").trim();
+    if (!text) continue;
+    (byCommunity[cid] ||= []).push({ id, score: detail?.score ?? 0, text });
+  }
+
+  const communities = Object.keys(byCommunity);
+  if (!communities.length) return { filepath: null, passageCount: 0 };
+
+  for (const cid of communities) byCommunity[cid].sort((a, b) => b.score - a.score);
+  communities.sort((a, b) => (byCommunity[b][0]?.score ?? 0) - (byCommunity[a][0]?.score ?? 0));
+
+  const lines: string[] = [`# Retrieved source passages for: ${userQuery}\n`];
+  let passageCount = 0;
+  for (const cid of communities) {
+    lines.push(`<!-- COMMUNITY_START: ${cid} -->`);
+    const label = communityLabels[cid];
+    lines.push(label && label !== cid ? `# ${label} (internal id: ${cid})\n` : `# ${cid}\n`);
+    lines.push("## relevant content (source passages)\n");
+    const charBudget = 8000;
+    let used = 0;
+    for (const p of byCommunity[cid]) {
+      if (used >= charBudget) break;
+      let text = p.text;
+      if (text.length > charBudget - used) {
+        text = text.substring(0, charBudget - used) + "\n\n[truncated — community content cap reached]";
+      }
+      lines.push(text);
+      lines.push("");
+      used += text.length;
+      passageCount++;
+    }
+    lines.push(`<!-- COMMUNITY_END: ${cid} -->\n`);
+  }
+
+  const fs = await import("fs/promises");
+  const path = await import("path");
+  const dir = outputDir || getMdManager().getOutputDir();
+  await fs.mkdir(dir, { recursive: true });
+  const filepath = path.join(dir, `${Date.now()}_evidence_fast.md`);
+  await fs.writeFile(filepath, lines.join("\n"), "utf-8");
+  return { filepath, passageCount };
+}

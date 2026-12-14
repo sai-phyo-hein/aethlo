@@ -476,6 +476,7 @@ export const handler = awslambda.streamifyResponse(
                 metadata: {
                     isFollowupQuery: finalState.isFollowupQuery,
                     skippedRetrieval: finalState.skippedRetrieval,
+                    retrievalRoute: finalState.retrievalRoute,
                     // s.approach is only set on legacy ReAct-fallback strategies;
                     // new-architecture specs use s.tool instead (graph_hop/
                     // find_paths/community_explore).
@@ -490,6 +491,7 @@ export const handler = awslambda.streamifyResponse(
                     predicatesFound: finalState.predicatesFound,
                     communitiesIdentified: finalState.communitiesIdentified,
                     resolutionMethod: finalState.resolutionMethod,
+                    communityResolution: finalState.preprocessor_community_resolution,
                     filesRead: finalState.filesRead,
                     resultsAnalyzed: finalState.resultsAnalyzed,
                     preprocessorChunkIds: finalState.preprocessor_chunk_ids,

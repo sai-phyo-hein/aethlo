@@ -3,12 +3,17 @@
  *
  * TS port of preprocessor.py — runs a deterministic pipeline before the
  * orchestrator, in this exact order:
- * 1. Query expansion (fast LLM)
- * 2. Evidence search + community metadata fetch — IN PARALLEL (two
- *    independent Qdrant calls, neither depends on the other's result)
- * 3. LLM resolves which community_id(s) from the metadata are relevant
+ * 1. Query expansion (fast LLM) — usually already done upstream by the
+ *    workflow's expand+route / classify+expand step
+ * 2. Community resolution from the (cached) metadata_registry by string
+ *    matching village_name / location_moo / subdistrict / district /
+ *    province — see location-resolver.ts. No LLM call unless the query
+ *    names a place that matches nothing; then the old LLM resolver runs.
+ * 3. Evidence search, filtered in Qdrant to the resolved community_ids
  * 4. HARD FILTER: drop every evidence point whose community_id is not in
  *    the resolved set, BEFORE any further LLM call sees it
+ *    — FAST ROUTE stops here: rank/cap chunks, fetch S3 text, return
+ *      (no Stage A/B, no canonical lookup; see run())
  * 5. Source structuring (indexed entity/predicate lists per surviving
  *    evidence point, grouped by community_id)
  * 6. Stage A — LLM filters evidence points using BOTH the quote text AND
@@ -60,6 +65,53 @@ import {
     ENTITY_PREDICATE_FILTER_SYSTEM_PROMPT,
     COMMUNITY_FILTER_SYSTEM_PROMPT,
 } from "../prompts/preprocessor-prompts";
+import {
+    toCommunityLocations,
+    resolveLocations,
+    formatCommunityLabel,
+} from "./location-resolver";
+
+// ---------------------------------------------------------------------------
+// metadata_registry cache
+// ---------------------------------------------------------------------------
+// The registry is a handful of hand-maintained records that change rarely,
+// but it was scrolled from Qdrant on every request. Cache it per warm Lambda
+// container so the router prompt and the location resolver can read it for
+// free. A failed/empty fetch is never cached.
+const METADATA_CACHE_TTL_MS = Number(process.env.METADATA_CACHE_TTL_MS || 10 * 60 * 1000);
+let metadataCache: { at: number; data: Record<string, any>[] } | null = null;
+let metadataInFlight: Promise<Record<string, any>[]> | null = null;
+
+export async function getCommunityMetadataCached(): Promise<Record<string, any>[]> {
+    if (metadataCache && Date.now() - metadataCache.at < METADATA_CACHE_TTL_MS) {
+        return metadataCache.data;
+    }
+    if (!metadataInFlight) {
+        metadataInFlight = (async () => {
+            try {
+                const data: Record<string, any>[] = await getManager().getAllCommunityMetadata();
+                if (data.length) metadataCache = { at: Date.now(), data };
+                return data;
+            } finally {
+                metadataInFlight = null;
+            }
+        })();
+    }
+    return metadataInFlight;
+}
+
+/** "fast": evidence passages straight to the synthesizer. "full": graph pipeline. */
+export type RetrievalRoute = "fast" | "full";
+
+export interface PreProcessorRunOptions {
+    route?: RetrievalRoute;
+    /**
+     * Place names the router LLM picked out of the question, already mapped
+     * to registry spellings (see EXPAND_AND_ROUTE_SYSTEM_PROMPT). Used only as
+     * extra text for deterministic location matching.
+     */
+    placeHints?: string[];
+}
 
 // ---------------------------------------------------------------------------
 // Community-keyword heuristic (no LLM needed)
@@ -125,6 +177,10 @@ export interface PreProcessorOutput {
     query_type: "pathing" | "exploration" | "community" | "general";
     needs_pathing: boolean;
     needs_community: boolean;
+    /** Which retrieval route produced this output. */
+    retrieval_route: RetrievalRoute;
+    /** How community_ids were resolved: string match, all (no place named), or LLM. */
+    community_resolution: "location_match" | "unscoped" | "llm" | "none";
 }
 
 interface SourceEntry {
@@ -207,7 +263,13 @@ export class PreProcessor {
      *   pre-step), the preprocessor falls back to expanding it itself,
      *   exactly as before.
      */
-    async run(userQuery: string, preExpandedQuery?: string): Promise<PreProcessorOutput> {
+    async run(
+        userQuery: string,
+        preExpandedQuery?: string,
+        options: PreProcessorRunOptions = {}
+    ): Promise<PreProcessorOutput> {
+        const route: RetrievalRoute = options.route || "full";
+
         // Step 1 – expand (skipped if already done upstream)
         const expanded = preExpandedQuery || await this.expandQuery(userQuery);
         if (preExpandedQuery) {
@@ -216,35 +278,57 @@ export class PreProcessor {
             console.log(`  📝 Expanded query: ${expanded.substring(0, 120)}...`);
         }
 
-        // Step 2 – evidence search AND community metadata fetch, IN PARALLEL.
-        // Neither depends on the other's output — evidence search needs
-        // only the expanded query embedding, metadata fetch is a plain
-        // scroll over metadata_registry.
-        const [evidenceResult, allMetadataResult] = await Promise.all([
-            this.searchEvidence(expanded),
-            this.getQdrantManager().getAllCommunityMetadata(),
-        ]);
-        let evidence = evidenceResult;
-        const allMetadata: Record<string, any>[] = allMetadataResult;
-        if (!evidence.length) {
-            return this.emptyResult(expanded);
+        // Step 2 – community resolution FIRST, from the cached
+        // metadata_registry, by string-matching the query against
+        // village_name / location_moo / subdistrict / district / province.
+        // When that settles it (the common case: a named place matched, or
+        // no place named at all), there is no LLM call, and the resolved ids
+        // are pushed into the Qdrant evidence search as a filter. Only a
+        // query that looks location-scoped but matches nothing (typo,
+        // unknown place) falls back to the old LLM resolver, run in parallel
+        // with an unfiltered search exactly as before.
+        const allMetadata = await getCommunityMetadataCached();
+        const locations = toCommunityLocations(allMetadata);
+        const communityLabels = this.buildCommunityLabels(allMetadata);
+        const locationResult = resolveLocations(userQuery, locations, options.placeHints || []);
+
+        let evidence: any[];
+        let resolvedCommunityIds: string[];
+        let communityResolution: PreProcessorOutput["community_resolution"];
+
+        if (locationResult.status !== "unresolved") {
+            resolvedCommunityIds = locationResult.communityIds;
+            communityResolution = locationResult.status === "matched" ? "location_match" : "unscoped";
+            const scoped =
+                locationResult.status === "matched" &&
+                resolvedCommunityIds.length > 0 &&
+                resolvedCommunityIds.length < locations.length;
+            console.log(
+                `  📍 Community resolution: ${communityResolution}` +
+                (scoped ? ` (${locationResult.level}) -> ${resolvedCommunityIds.join(", ")}` : " (all communities)")
+            );
+            evidence = await this.searchEvidence(expanded, scoped ? resolvedCommunityIds : undefined);
+            if (scoped && !evidence.length) {
+                // Filtered search came back empty (e.g. the field isn't
+                // filterable on this cluster) — retry unfiltered; the hard
+                // filter below still applies.
+                console.log("  ⚠️  Scoped evidence search empty — retrying unfiltered");
+                evidence = await this.searchEvidence(expanded);
+            }
+        } else {
+            communityResolution = allMetadata.length ? "llm" : "none";
+            console.log("  📍 Place named but not matched in registry — asking LLM to resolve communities");
+            [evidence, resolvedCommunityIds] = await Promise.all([
+                this.searchEvidence(expanded),
+                this.resolveCommunityIds(userQuery, allMetadata),
+            ]);
         }
 
-        // Build a community_id -> human-readable label map from the SAME
-        // metadata fetch used for resolution — no extra Qdrant call. This
-        // is what lets the aggregator/synthesizer refer to "Village 2"
-        // instead of the opaque internal community_id string, and is the
-        // only reliable way to connect a user's "village 1"/"village 2"
-        // phrasing to the right community_id, since internal IDs like
-        // หมู่-1_village-1 vs หมู่-2_village2 have inconsistent formatting
-        // (note the missing hyphen before "2") that an LLM can plausibly
-        // misread.
-        const communityLabels = this.buildCommunityLabels(allMetadata);
+        if (!evidence.length) {
+            return this.emptyResult(expanded, route, communityResolution);
+        }
 
-        // Step 3 – LLM resolves which community_id(s) are relevant
-        const resolvedCommunityIds = await this.resolveCommunityIds(userQuery, allMetadata);
-
-        // Step 4 – HARD FILTER: drop evidence from non-relevant communities
+        // Step 3 – HARD FILTER: drop evidence from non-relevant communities
         // before any further LLM call sees it. resolvedCommunityIds is
         // empty only when resolution itself failed — in that case skip the
         // filter rather than dropping everything, since an empty set there
@@ -254,7 +338,7 @@ export class PreProcessor {
             evidence = evidence.filter((e: any) => allowed.has(e.community_id));
             if (!evidence.length) {
                 console.log("  ⚠️  No evidence left after community filtering");
-                return this.emptyResult(expanded);
+                return this.emptyResult(expanded, route, communityResolution);
             }
         } else {
             console.log("  ⚠️  Community resolution returned nothing — skipping hard filter");
@@ -272,6 +356,35 @@ export class PreProcessor {
         // Step 5 – structure sources, grouped by community_id
         const { sources, communityIds } = this.structureSources(evidence);
 
+        // FAST ROUTE: the question is simple enough to answer from the
+        // source passages themselves, so skip Stage A/B (two sequential LLM
+        // calls) and canonical ID lookups (only the graph pipeline needs
+        // them). Chunks are still ranked and capped per community by
+        // embedding score + lexical overlap, then fetched from S3.
+        if (route === "fast") {
+            const all = this.allFromSources(sources, communityIds);
+            const fastChunkIds = this.capChunksPerCommunity(all.chunkIds, all.chunkDetails, userQuery);
+            const fastChunkTexts = await this.fetchS3ChunkTexts(fastChunkIds, all.chunkDetails);
+            return this.buildOutput({
+                userQuery,
+                expandedQuery: expanded,
+                evidenceIds,
+                entityIds: [],
+                entityDetails: {},
+                predicateIds: [],
+                predicateDetails: {},
+                communityIds: all.communities,
+                communityLabels,
+                chunkIds: fastChunkIds,
+                chunkDetails: all.chunkDetails,
+                chunkTexts: fastChunkTexts,
+                allFilteredRawEntities: all.entities,
+                allFilteredRawPredicates: all.predicates,
+                route,
+                communityResolution,
+            });
+        }
+
         // Step 6 – Stage A: evidence-point selection using quote +
         // community_id together
         let selectedKeys: string[];
@@ -286,7 +399,7 @@ export class PreProcessor {
 
         if (!selectedKeys.length) {
             console.log("  ⚠️  No sources selected as relevant");
-            return this.emptyResult(expanded);
+            return this.emptyResult(expanded, route, communityResolution);
         }
 
         const selectedSources: Record<string, SourceEntry> = {};
@@ -318,7 +431,7 @@ export class PreProcessor {
 
         if (!filteredEntities.length && !filteredPredicates.length && !chunkIds.length) {
             console.log("  ⚠️  No entities, predicates, or chunks after filtering");
-            return this.emptyResult(expanded);
+            return this.emptyResult(expanded, route, communityResolution);
         }
 
         // Cap chunk_ids per community BEFORE the S3 fetch — avoids wasted
@@ -371,6 +484,8 @@ export class PreProcessor {
             // verbatim in evidence_registry.
             allFilteredRawEntities: filteredEntities,
             allFilteredRawPredicates: filteredPredicates,
+            route,
+            communityResolution,
         });
     }
 
@@ -394,9 +509,9 @@ export class PreProcessor {
     // Step 2 – Evidence Search
     // ------------------------------------------------------------------
 
-    private async searchEvidence(expandedQuery: string): Promise<any[]> {
+    private async searchEvidence(expandedQuery: string, communityIds?: string[]): Promise<any[]> {
         const manager = this.getQdrantManager();
-        return manager.searchEvidence([expandedQuery], 10, 0.2);
+        return manager.searchEvidence([expandedQuery], 10, 0.2, communityIds);
     }
 
     // ------------------------------------------------------------------
@@ -418,6 +533,16 @@ export class PreProcessor {
      */
     private buildCommunityLabels(allMetadata: Record<string, any>[]): Record<string, string> {
         const labels: Record<string, string> = {};
+
+        // Preferred: the administrative fields added to the registry
+        // (village_name, location_moo, subdistrict, district, province) give
+        // a full, unambiguous label like "บ้านX (หมู่ 2), ต.Y, อ.Z, จ.W".
+        for (const loc of toCommunityLocations(allMetadata)) {
+            const label = formatCommunityLabel(loc);
+            if (label !== loc.unique_id) labels[loc.unique_id] = label;
+        }
+
+        // Fallback for records without those fields: the older heuristic.
         const labelFieldCandidates = [
             "location_village", "location_moo", "village_name", "village",
             "moo", "document_title", "name", "title",
@@ -425,7 +550,7 @@ export class PreProcessor {
 
         for (const payload of allMetadata || []) {
             const uid = payload?.unique_id;
-            if (!uid) continue;
+            if (!uid || labels[uid]) continue;
 
             const parts: string[] = [];
             for (const field of labelFieldCandidates) {
@@ -1242,6 +1367,8 @@ export class PreProcessor {
         predicatesByCommunity?: Record<string, string[]>;
         allFilteredRawEntities?: string[];
         allFilteredRawPredicates?: string[];
+        route?: RetrievalRoute;
+        communityResolution?: PreProcessorOutput["community_resolution"];
     }): PreProcessorOutput {
         const { queryType, needsPathing, needsCommunity } = this.classifyQuery(
             params.userQuery,
@@ -1278,6 +1405,8 @@ export class PreProcessor {
             query_type: queryType,
             needs_pathing: needsPathing,
             needs_community: needsCommunity,
+            retrieval_route: params.route || "full",
+            community_resolution: params.communityResolution || "none",
         };
     }
 
@@ -1309,7 +1438,11 @@ export class PreProcessor {
     // Helpers
     // ------------------------------------------------------------------
 
-    private emptyResult(expandedQuery: string = ""): PreProcessorOutput {
+    private emptyResult(
+        expandedQuery: string = "",
+        route: RetrievalRoute = "full",
+        communityResolution: PreProcessorOutput["community_resolution"] = "none"
+    ): PreProcessorOutput {
         return {
             expanded_query: expandedQuery,
             evidence_ids: [],
@@ -1329,6 +1462,8 @@ export class PreProcessor {
             query_type: "general",
             needs_pathing: false,
             needs_community: false,
+            retrieval_route: route,
+            community_resolution: communityResolution,
         };
     }
 }

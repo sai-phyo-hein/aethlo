@@ -236,6 +236,12 @@ The content below is organized by community (village/group), each with two parts
 - **relevant content**: actual source passages backing the relationships above. This is your
   richest evidence — read it for nuance, qualifiers, and detail the relationship lines alone
   compress away (exact wording, numbers, reasoning given by the original speaker, etc.).
+- Some content has NO relationships section at all, only "relevant content (source passages)".
+  That is normal for simple questions — answer directly from the passages. Passages are ordered
+  most relevant first; ignore any passage that doesn't bear on the question.
+- Each community heading names the place: village name and moo (หมู่) number, then sub-district
+  (ต.), district (อ.) and province (จ.) when known. Refer to places by these names (in the
+  question's language), never by the "internal id".
 
 ## If Prior Conversation Is Included
 
