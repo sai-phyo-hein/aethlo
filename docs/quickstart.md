@@ -5,15 +5,31 @@ One script does everything in `manual.md` that you actually need: SES, the Cogni
 ## Before you start
 
 - The three patches are applied to the repo.
-- AWS CLI v2 (recent) is signed in to the account with `npx sst deploy` rights, plus `cognito-idp`, `sesv2` and `iam:CreateServiceLinkedRole`.
+- AWS CLI v2, recent enough to have `aws login` (update it if `aws login help` fails).
+- Your AWS console user can deploy with SST and use `cognito-idp`, `sesv2` and `iam:CreateServiceLinkedRole`.
 - Node 20+.
 
 ## Run it
 
-From the repo root:
+Sign in with your AWS console account. A browser opens; pick the region `ap-southeast-1` if asked.
+
+```bash
+aws login
+```
+
+Then, from the repo root:
 
 ```bash
 ADMIN_EMAIL=you@cmu.ac.th bash quickstart.sh
+```
+
+If you skip `aws login`, the script runs it for you. To use a named profile, run `aws login --profile myprofile` and add `AWS_PROFILE=myprofile` in front of the script.
+
+The sign-in lasts up to 12 hours. SST can't read an `aws login` session by itself, so the script adds a small bridge profile (`default-aethlo`, or `<profile>-aethlo`) to `~/.aws/config` that hands SST fresh credentials. To deploy again later by hand, use the same bridge profile:
+
+```bash
+. ./.aethlo-pool.env
+AWS_PROFILE=default-aethlo COGNITO_USER_POOL_ID="$USER_POOL_ID" COGNITO_CLIENT_ID="$CLIENT_ID" npx sst deploy --stage staging
 ```
 
 AWS emails you a verification link. Click it and the script carries on by itself. When it says **Done**, run `npm run dev` and sign in as that email. You get the code by email, and the settings icon (Manage Users) shows because you're in `admins`.
@@ -27,6 +43,11 @@ If the app builds on Amplify Hosting, add `VITE_USER_POOL_ID` and `VITE_USER_POO
 - **SES stays in its sandbox.** Codes only reach verified addresses. Before someone you add in Manage Users can sign in, verify their email too: `aws sesv2 create-email-identity --email-identity them@cmu.ac.th --region ap-southeast-1`. They click the link AWS sends. To drop this step, request SES production access (manual.md, section 1b).
 - No deletion protection, default token lifetimes, no custom password policy (no one uses passwords anyway).
 - Old chats from before sign-in are hidden. Manual section 11c shows how to give them to one user, if you care.
+
+## If something fails
+
+- `ExpiredToken` or `AccessDenied` right after `aws login`: old access keys in `~/.aws/credentials` for the same profile win over the login. Delete them, or use a named profile.
+- Session expired (after 12 hours): run `aws login` again.
 
 ## Undo
 

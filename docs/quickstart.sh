@@ -8,6 +8,10 @@
 # group and your admin account, writes .env.local, deploys the backend with
 # SST and puts the new Function URLs in src/lambdaBackendUrls.ts.
 # Safe to re-run: the pool ids are kept in .aethlo-pool.env.
+#
+# AWS credentials come from `aws login` (CLI v2 browser sign-in). If you are
+# not signed in yet, the script runs `aws login` for you. Use AWS_PROFILE to
+# pick a profile other than "default".
 set -euo pipefail
 
 : "${ADMIN_EMAIL:?Set ADMIN_EMAIL, e.g. ADMIN_EMAIL=you@cmu.ac.th bash quickstart.sh}"
@@ -15,7 +19,22 @@ export AWS_REGION="${AWS_REGION:-ap-southeast-1}"
 SENDER="${SENDER:-$ADMIN_EMAIL}"     # the address the codes come from
 STAGE="${STAGE:-staging}"         # SST stage to deploy
 aws() { command aws --region "$AWS_REGION" "$@"; }
+
+# 0. Credentials from `aws login`. SST's deploy engine (Pulumi) can't read
+# `aws login` sessions directly, so we add a bridge profile that asks the CLI
+# for fresh credentials each time (credential_process), and use it everywhere.
+LOGIN_PROFILE="${AWS_PROFILE:-default}"
+unset AWS_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+if ! aws sts get-caller-identity --profile "$LOGIN_PROFILE" >/dev/null 2>&1; then
+  aws login --profile "$LOGIN_PROFILE"
+fi
+BRIDGE_PROFILE="${LOGIN_PROFILE}-aethlo"
+command aws configure set credential_process \
+  "aws configure export-credentials --profile $LOGIN_PROFILE --format process" --profile "$BRIDGE_PROFILE"
+command aws configure set region "$AWS_REGION" --profile "$BRIDGE_PROFILE"
+export AWS_PROFILE="$BRIDGE_PROFILE"
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+echo "Using AWS account $ACCOUNT_ID (signed in via aws login, profile $LOGIN_PROFILE)"
 
 # 1. SES: verify the sender (and the admin, since SES starts in its sandbox).
 for addr in $(printf '%s\n%s\n' "$SENDER" "$ADMIN_EMAIL" | sort -u); do
