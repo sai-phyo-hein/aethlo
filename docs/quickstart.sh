@@ -89,16 +89,30 @@ mv .env.local.tmp .env.local
 
 # 4. Backend: deploy, then copy the three Function URLs into the app.
 npm install
-COGNITO_USER_POOL_ID="$USER_POOL_ID" COGNITO_CLIENT_ID="$CLIENT_ID" npx sst deploy --stage "$STAGE"
+# The patched sst.config.ts defines a UserAdmin function. Without it the deploy
+# "works" but Manage Users has no backend, so stop early.
+grep -q '"UserAdmin"' sst.config.ts || {
+  echo "sst.config.ts has no UserAdmin function: apply the patches (or copy sst.config.ts from aethlo-signin/) first." >&2
+  exit 1
+}
+COGNITO_USER_POOL_ID="$USER_POOL_ID" COGNITO_CLIENT_ID="$CLIENT_ID" \
+  npx sst deploy --stage "$STAGE" 2>&1 | tee .sst-deploy.log
+# Take the URLs from the deploy's printed outputs (SST 4 doesn't always write
+# .sst/outputs.json).
 node -e '
   const fs = require("fs");
-  const o = JSON.parse(fs.readFileSync(".sst/outputs.json", "utf8"));
+  const log = fs.readFileSync(".sst-deploy.log", "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
   const f = "src/lambdaBackendUrls.ts";
   let s = fs.readFileSync(f, "utf8");
+  const missing = [];
   for (const [key, out] of [["kgReasoningHandler", "api"], ["chatHistory", "chatHistory"], ["userAdmin", "userAdmin"]]) {
-    s = s.replace(new RegExp(key + ": \x27[^\x27]*\x27"), key + ": \x27" + o[out] + "\x27");
+    const m = log.match(new RegExp("^\\s*" + out + ":\\s*(https://\\S+)", "m"));
+    if (!m) { missing.push(out); continue; }
+    s = s.replace(new RegExp(key + ": \x27[^\x27]*\x27"), key + ": \x27" + m[1] + "\x27");
   }
   fs.writeFileSync(f, s);
+  if (missing.length) { console.error("No URL found in the deploy output for: " + missing.join(", ")); process.exit(1); }
+  console.log("Updated src/lambdaBackendUrls.ts");
 '
 
 cat <<EOF

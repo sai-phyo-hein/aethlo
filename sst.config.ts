@@ -12,19 +12,50 @@ export default $config({
   async run() {
     // Check if the secret ARN exists
 
+    // Sign-in: the Cognito user pool and web app client the sign-in page uses
+    // (created from the CLI, see manual.md). Every function below verifies the
+    // caller's ID token against these. Export both before deploying:
+    //   COGNITO_USER_POOL_ID=ap-southeast-1_xxx COGNITO_CLIENT_ID=xxx npx sst deploy
+    const userPoolId = process.env.COGNITO_USER_POOL_ID;
+    const userPoolClientId = process.env.COGNITO_CLIENT_ID;
+    if (!userPoolId || !userPoolClientId) {
+      throw new Error("Set COGNITO_USER_POOL_ID and COGNITO_CLIENT_ID before deploying (see manual.md).");
+    }
+    const authEnv = { COGNITO_USER_POOL_ID: userPoolId, COGNITO_CLIENT_ID: userPoolClientId };
+    // The pool's region is the prefix of its id ("ap-southeast-1_AbC123").
+    const userPoolArn = `arn:aws:cognito-idp:${userPoolId.split("_")[0]}:*:userpool/${userPoolId}`;
+
+    // The web app now sends `Authorization: Bearer <idToken>`. A wildcard
+    // Allow-Headers does not cover Authorization in browsers, so name it.
+    const url = {
+      cors: {
+        allowOrigins: ["*"],
+        allowMethods: ["POST" as const],
+        allowHeaders: ["content-type", "authorization"],
+      },
+    };
+
     // Chat-turn log: one item per turn, grouped by session id, ordered by time.
+    // Each turn row also carries userId (the owner's Cognito sub). The byUser
+    // index lists one user's sessions without scanning everyone's. It is
+    // sparse: rows without userId (the digest row, turns from before sign-in)
+    // are not in it.
     const chatTable = new sst.aws.Dynamo("ChatMessages", {
       fields: {
         chatSessionId: "string",
         chatTime: "string",
+        userId: "string",
       },
       primaryIndex: { hashKey: "chatSessionId", rangeKey: "chatTime" },
+      globalIndexes: {
+        byUser: { hashKey: "userId", rangeKey: "chatTime" },
+      },
     });
 
     const chatFunction = new sst.aws.Function("ChatHandler", {
       handler: "packages/kg-reasoning/index.handler",
       streaming: true,
-      url: true,
+      url,
       timeout: "3 minutes",
       // Grants the function DynamoDB access to chatTable and links its name.
       link: [chatTable],
@@ -39,7 +70,8 @@ export default $config({
         SOURCE_DOC_BUCKET: "cmu-ci-documents",
         AGGREGATED_RESULTS_BUCKET : "ci-aggregated-results",
         CHAT_TABLE_NAME: chatTable.name,
-        DEBUG_MODE: "false"
+        DEBUG_MODE: "false",
+        ...authEnv,
       },
       permissions: [
         {
@@ -79,7 +111,7 @@ export default $config({
     // link:[chatTable] grants dynamodb:* on the table ARN (covers Scan/Query).
     const chatHistoryFunction = new sst.aws.Function("ChatHistory", {
       handler: "packages/kg-reasoning/chat-history.handler",
-      url: true,
+      url,
       timeout: "15 seconds",
       link: [chatTable],
       environment: {
@@ -87,6 +119,8 @@ export default $config({
         // Same bucket ChatHandler uploads each turn's aggregated markdown to;
         // the `evidence` action GETs {chatSessionId}/{chatTime}.md from here.
         AGGREGATED_RESULTS_BUCKET: "ci-aggregated-results",
+        CHAT_USER_INDEX: "byUser",
+        ...authEnv,
       },
       permissions: [
         // Read-only on the aggregated-results bucket — the `evidence` action
@@ -99,9 +133,36 @@ export default $config({
       ],
     });
 
+    // Admin-only API behind the "Manage Users" menu: lists, adds, removes,
+    // enables/disables the users allowed to sign in and sets their role. Checks the caller is in the `admins`
+    // group itself (see user-admin.ts).
+    const userAdminFunction = new sst.aws.Function("UserAdmin", {
+      handler: "packages/kg-reasoning/user-admin.handler",
+      url,
+      timeout: "15 seconds",
+      environment: { ...authEnv },
+      permissions: [
+        {
+          actions: [
+            "cognito-idp:ListUsers",
+            "cognito-idp:ListUsersInGroup",
+            "cognito-idp:AdminCreateUser",
+            "cognito-idp:AdminDeleteUser",
+            "cognito-idp:AdminAddUserToGroup",
+            "cognito-idp:AdminRemoveUserFromGroup",
+            "cognito-idp:AdminEnableUser",
+            "cognito-idp:AdminDisableUser",
+            "cognito-idp:AdminUserGlobalSignOut",
+          ],
+          resources: [userPoolArn],
+        },
+      ],
+    });
+
     return {
       api: chatFunction.url,
       chatHistory: chatHistoryFunction.url,
+      userAdmin: userAdminFunction.url,
     };
   },
 });
