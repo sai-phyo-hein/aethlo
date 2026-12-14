@@ -7,12 +7,21 @@
 # It verifies your email in SES, creates the Cognito pool, client, `admins`
 # group and your admin account, writes .env.local, deploys the backend with
 # SST and puts the new Function URLs in src/lambdaBackendUrls.ts.
-# Safe to re-run: the pool ids are kept in .aethlo-pool.env.
+# Safe to re-run from anywhere: it finds the pool by name (aethlo-users) in
+# AWS and reuses it, so it never makes a second one.
 #
 # AWS credentials come from `aws login` (CLI v2 browser sign-in). If you are
 # not signed in yet, the script runs `aws login` for you. Use AWS_PROFILE to
 # pick a profile other than "default".
 set -euo pipefail
+
+# Work from the repo root (the folder with sst.config.ts), wherever the script
+# lives (e.g. docs/) and wherever it is run from.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+while [ ! -f "$ROOT/sst.config.ts" ] && [ "$ROOT" != / ]; do ROOT="$(dirname "$ROOT")"; done
+[ -f "$ROOT/sst.config.ts" ] || { echo "Can't find the repo root (no sst.config.ts above the script)." >&2; exit 1; }
+cd "$ROOT"
+POOL_NAME=aethlo-users
 
 : "${ADMIN_EMAIL:?Set ADMIN_EMAIL, e.g. ADMIN_EMAIL=you@cmu.ac.th bash quickstart.sh}"
 export AWS_REGION="${AWS_REGION:-ap-southeast-1}"
@@ -45,13 +54,22 @@ for addr in $(printf '%s\n%s\n' "$SENDER" "$ADMIN_EMAIL" | sort -u); do
       --query VerifiedForSendingStatus --output text)" = "True" ]; do sleep 10; done
 done
 
-# 2. Cognito pool, web client, admins group, admin user.
-if [ -f .aethlo-pool.env ]; then
-  . ./.aethlo-pool.env
+# 2. Cognito pool, web client, admins group, admin user. Every step looks in
+# AWS first and only creates what is missing.
+POOL_IDS=$(aws cognito-idp list-user-pools --max-results 60 \
+  --query "UserPools[?Name=='$POOL_NAME'].Id" --output text)
+set -- $POOL_IDS
+if [ $# -gt 1 ]; then
+  echo "There are $# pools named $POOL_NAME in $AWS_REGION: $*" >&2
+  echo "Keep one and delete the others, then run this again:" >&2
+  echo "  aws cognito-idp delete-user-pool --region $AWS_REGION --user-pool-id <id-to-delete>" >&2
+  exit 1
+elif [ $# -eq 1 ]; then
+  USER_POOL_ID=$1
   echo "Reusing pool $USER_POOL_ID"
 else
   USER_POOL_ID=$(aws cognito-idp create-user-pool --query UserPool.Id --output text --cli-input-json "{
-    \"PoolName\": \"aethlo-users\",
+    \"PoolName\": \"$POOL_NAME\",
     \"UserPoolTier\": \"ESSENTIALS\",
     \"UsernameAttributes\": [\"email\"],
     \"UsernameConfiguration\": { \"CaseSensitive\": false },
@@ -66,20 +84,29 @@ else
     },
     \"AccountRecoverySetting\": { \"RecoveryMechanisms\": [{ \"Name\": \"admin_only\", \"Priority\": 1 }] }
   }")
+  echo "Created pool $USER_POOL_ID"
+fi
+
+CLIENT_ID=$(aws cognito-idp list-user-pool-clients --user-pool-id "$USER_POOL_ID" --max-results 60 \
+  --query "UserPoolClients[?ClientName=='aethlo-web'] | [0].ClientId" --output text)
+if [ -z "$CLIENT_ID" ] || [ "$CLIENT_ID" = None ]; then
   CLIENT_ID=$(aws cognito-idp create-user-pool-client --user-pool-id "$USER_POOL_ID" \
     --client-name aethlo-web --no-generate-secret \
     --explicit-auth-flows ALLOW_USER_AUTH ALLOW_REFRESH_TOKEN_AUTH \
     --prevent-user-existence-errors LEGACY \
     --query UserPoolClient.ClientId --output text)
-  aws cognito-idp create-group --user-pool-id "$USER_POOL_ID" --group-name admins >/dev/null
-  aws cognito-idp admin-create-user --user-pool-id "$USER_POOL_ID" --username "$ADMIN_EMAIL" \
-    --user-attributes Name=email,Value="$ADMIN_EMAIL" Name=email_verified,Value=true \
-    --message-action SUPPRESS >/dev/null
-  aws cognito-idp admin-add-user-to-group --user-pool-id "$USER_POOL_ID" \
-    --username "$ADMIN_EMAIL" --group-name admins
-  printf 'USER_POOL_ID=%s\nCLIENT_ID=%s\n' "$USER_POOL_ID" "$CLIENT_ID" > .aethlo-pool.env
-  echo "Created pool $USER_POOL_ID, client $CLIENT_ID, admin $ADMIN_EMAIL"
+  echo "Created client $CLIENT_ID"
 fi
+
+aws cognito-idp get-group --user-pool-id "$USER_POOL_ID" --group-name admins >/dev/null 2>&1 \
+  || aws cognito-idp create-group --user-pool-id "$USER_POOL_ID" --group-name admins >/dev/null
+aws cognito-idp admin-get-user --user-pool-id "$USER_POOL_ID" --username "$ADMIN_EMAIL" >/dev/null 2>&1 \
+  || aws cognito-idp admin-create-user --user-pool-id "$USER_POOL_ID" --username "$ADMIN_EMAIL" \
+       --user-attributes Name=email,Value="$ADMIN_EMAIL" Name=email_verified,Value=true \
+       --message-action SUPPRESS >/dev/null
+aws cognito-idp admin-add-user-to-group --user-pool-id "$USER_POOL_ID" \
+  --username "$ADMIN_EMAIL" --group-name admins
+echo "Pool $USER_POOL_ID, client $CLIENT_ID, admin $ADMIN_EMAIL"
 
 # 3. Web app config (.env.local), keeping any other lines already there.
 touch .env.local
