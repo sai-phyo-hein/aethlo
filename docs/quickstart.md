@@ -55,3 +55,10 @@ If the app builds on Amplify Hosting, add `VITE_USER_POOL_ID` and `VITE_USER_POO
 . ./.aethlo-pool.env
 aws cognito-idp delete-user-pool --user-pool-id "$USER_POOL_ID" --region ap-southeast-1
 ```
+
+
+## Add to SES list (only for this free version)
+```bash
+aws sesv2 create-email-identity --email-identity them@example.com --region ap-southeast-1 --profile default-aethlo
+```
+- users will need to verify their emails
