@@ -36,6 +36,7 @@ export const AdminSettings = () => {
         size="icon"
         variant="ghost"
         aria-label={t("admin.settings")}
+        title={t("admin.settings")}
         aria-expanded={open}
         className="h-9 w-9 hover:bg-zinc-100 text-zinc-600 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
       >

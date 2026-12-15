@@ -2,7 +2,9 @@
   "sidebar": {
     "chats": "Chats",
     "newChat": "New Chat",
-    "delete": "Delete"
+    "delete": "Delete",
+    "expand": "Show chats",
+    "collapse": "Hide chats"
   },
   "chat": {
     "greeting": "Hello! How can I help you today?",

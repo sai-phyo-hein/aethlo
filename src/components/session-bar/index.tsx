@@ -46,7 +46,8 @@ export const SessionBar = ({ isCollapsed, onToggleCollapse, compact = false }: S
           size="icon"
           variant="ghost"
           className="h-8 w-8 rounded-md hover:bg-zinc-200 text-zinc-600 dark:hover:bg-zinc-800 dark:text-zinc-400"
-          aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          aria-label={isCollapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+          title={isCollapsed ? t("sidebar.expand") : t("sidebar.collapse")}
         >
           {isCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
         </Button>
