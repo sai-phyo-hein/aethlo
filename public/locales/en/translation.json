@@ -19,27 +19,27 @@
     "starter": {
       "subtitle": "Pick a starting point, or type your own question below.",
       "analysisTag": "Analysis",
-      "hint": "Cards with a place name fill the box so you can type the name first.",
+      "hint": "Cards with a village name fill the box so you can type the name first.",
       "cards": {
         "overview": {
           "title": "Community overview",
-          "description": "Where each community is, its main issues and what sets it apart",
-          "prompt": "Give me an overview of all the communities in the data: where each one is (village, sub-district, district, province), its main issues, and what makes it different from the others."
+          "description": "Where each village is, its main issues and what sets it apart",
+          "prompt": "Give me an overview of all the villages in the data: where each one is, its main issues, and what makes it different from the others."
         },
         "topProblems": {
           "title": "Rank the biggest problems",
           "description": "The most common and most serious issues across all villages",
-          "prompt": "What are the most common problems across all communities? Rank them by how widespread and how serious they are, and say which villages each one affects."
+          "prompt": "What are the most common problems across all villages? Rank them by how widespread and how serious they are, and say which villages each one affects."
         },
-        "compareDistricts": {
-          "title": "Compare districts",
-          "description": "How problems and resources differ from one district to another",
-          "prompt": "Compare the districts in the data: which face the most serious problems, how do their issues and resources differ, and what do they have in common?"
+        "compareVillages": {
+          "title": "Compare the villages",
+          "description": "How problems and resources differ between villages",
+          "prompt": "Compare all the villages: which face the most serious problems, how do their issues and resources differ, and what do they have in common?"
         },
         "rootCauses": {
           "title": "Find root causes",
           "description": "What lies behind the biggest problems and how they connect",
-          "prompt": "What are the root causes behind the biggest problems in these communities, and how are the problems connected to each other?"
+          "prompt": "What are the root causes behind the biggest problems in these villages, and how are the problems connected to each other?"
         },
         "village": {
           "title": "Analyze a village",
@@ -47,23 +47,241 @@
           "prompt": "Analyze [village name]: its main problems and their causes, its local resources and groups, and what should be done first.",
           "placeholder": "[village name]"
         },
-        "area": {
-          "title": "Analyze a district or province",
-          "description": "A wider look across every village in an area",
-          "prompt": "Analyze the communities in [district or province]: the shared problems, the differences between villages, and the issues that need attention first.",
-          "placeholder": "[district or province]"
-        },
         "strengths": {
           "title": "Local strengths",
-          "description": "Resources, groups and knowledge communities already have",
-          "prompt": "What strengths, local resources, community groups and local knowledge do these communities have that could help them solve their problems?"
+          "description": "Resources, groups and knowledge villages already have",
+          "prompt": "What strengths, local resources, community groups and local knowledge do these villages have that could help them solve their problems?"
         },
         "water": {
           "title": "Water and farming issues",
           "description": "Which villages struggle with water, land or agriculture",
-          "prompt": "Which communities have problems with water, land or agriculture, and what are those problems?"
+          "prompt": "Which villages have problems with water, land or agriculture, and what are those problems?"
+        },
+        "debt": {
+          "title": "Household debt",
+          "description": "Which villages carry the most debt, and why",
+          "prompt": "Which villages have the most serious household debt problems? What causes the debt and who is most affected?"
+        },
+        "income": {
+          "title": "Income and livelihoods",
+          "description": "Main sources of income and how stable they are",
+          "prompt": "Compare the main sources of income in each village. Which livelihoods are stable, which are at risk, and why?"
+        },
+        "elderly": {
+          "title": "Care for older people",
+          "description": "How villages look after the elderly and where gaps are",
+          "prompt": "How do the villages care for older people? Where are the biggest gaps in elderly care, and which villages handle it best?"
+        },
+        "youth": {
+          "title": "Young people",
+          "description": "Education, jobs and migration of young people",
+          "prompt": "What are the main issues facing young people in these villages: education, jobs, migration to cities? Compare the villages."
+        },
+        "health": {
+          "title": "Health problems",
+          "description": "Common health issues and access to care",
+          "prompt": "What are the most common health problems in each village, and how easy is it for people to get health care?"
+        },
+        "priorities": {
+          "title": "What to fix first",
+          "description": "Which problems to tackle first, with reasons",
+          "prompt": "If the villages could only tackle three problems this year, which should they be and why? Base it on how serious, urgent and solvable each problem is."
+        },
+        "sharedProblems": {
+          "title": "Problems villages share",
+          "description": "Issues that several villages face together",
+          "prompt": "Which problems are shared by several villages, and could they be solved together rather than one village at a time?"
+        },
+        "uniqueProblems": {
+          "title": "Problems unique to one village",
+          "description": "Issues found in only one place",
+          "prompt": "Which problems appear in only one village? Why might that village be different?"
+        },
+        "mostVulnerable": {
+          "title": "Most vulnerable groups",
+          "description": "Who is hit hardest by the problems",
+          "prompt": "Which groups of people are most vulnerable in these villages (older people, children, people with disabilities, the poor), and what problems do they face?"
+        },
+        "groupsWork": {
+          "title": "Community groups at work",
+          "description": "What local groups do and how well it works",
+          "prompt": "What community groups exist in each village (savings groups, women's groups, farmer groups, volunteers)? What do they do, and how effective are they?"
+        },
+        "agricultureCompare": {
+          "title": "Farming compared",
+          "description": "Crops, costs and problems farm by farm",
+          "prompt": "Compare farming across the villages: main crops, costs, market prices and the biggest problems farmers face."
+        },
+        "environment": {
+          "title": "Environment and land",
+          "description": "Forests, waste, pollution and land use",
+          "prompt": "What environmental problems do the villages face (forest loss, waste, burning, chemicals, land use), and which villages are most affected?"
+        },
+        "climate": {
+          "title": "Drought, floods and weather",
+          "description": "How weather and seasons hurt each village",
+          "prompt": "How do drought, floods or changing seasons affect each village, and how do people cope today?"
+        },
+        "migration": {
+          "title": "People moving away",
+          "description": "Who leaves the villages and what that changes",
+          "prompt": "Are people moving away from these villages for work? Who leaves, where do they go, and how does it affect the families left behind?"
+        },
+        "bestPractice": {
+          "title": "What works well",
+          "description": "Good practices other villages could copy",
+          "prompt": "What has worked well in some villages that other villages could learn from or copy?"
+        },
+        "resourceGaps": {
+          "title": "Needs versus resources",
+          "description": "Where needs are high but resources are low",
+          "prompt": "Match each village's main needs against the resources it already has. Where is the gap between need and resources biggest?"
+        },
+        "market": {
+          "title": "Selling local products",
+          "description": "Products, markets and what holds sales back",
+          "prompt": "What local products do the villages make or grow for sale, where do they sell them, and what stops them from earning more?"
+        },
+        "tourism": {
+          "title": "Tourism potential",
+          "description": "Places, culture and products that could draw visitors",
+          "prompt": "Which villages have potential for community tourism (nature, culture, food, crafts), and what would they need to make it work?"
+        },
+        "education": {
+          "title": "Schools and learning",
+          "description": "Access to education and the problems children face",
+          "prompt": "How is access to schooling in each village? What problems do children and parents face with education?"
+        },
+        "children": {
+          "title": "Children and families",
+          "description": "Child care, nutrition and family problems",
+          "prompt": "What problems do children and young families face in these villages: child care, nutrition, parents working away?"
+        },
+        "infrastructure": {
+          "title": "Roads, power and services",
+          "description": "Basic infrastructure and what is missing",
+          "prompt": "Compare basic infrastructure across the villages: roads, electricity, water supply, internet, public services. What is missing where?"
+        },
+        "housing": {
+          "title": "Housing and land rights",
+          "description": "Homes, land titles and security of tenure",
+          "prompt": "Do people in these villages have problems with housing or land rights, such as no land title or living on disputed land?"
+        },
+        "jobs": {
+          "title": "Jobs and skills",
+          "description": "Work available locally and skills people need",
+          "prompt": "What jobs are available in or near each village, and what skills would help people earn more locally?"
+        },
+        "causeEffect": {
+          "title": "Chains of cause and effect",
+          "description": "How one problem leads to another",
+          "prompt": "Trace how problems lead to one another in these villages, for example how water shortage affects income, debt and migration."
+        },
+        "quickWins": {
+          "title": "Quick wins",
+          "description": "Low-cost actions that could help soon",
+          "prompt": "What low-cost actions could make a quick difference in these villages, using resources and groups they already have?"
+        },
+        "bestOff": {
+          "title": "Strongest and weakest villages",
+          "description": "Which villages are doing best and worst, and why",
+          "prompt": "Which villages are doing best overall and which are struggling most? Explain the reasons using the data."
+        },
+        "cooperation": {
+          "title": "Working together",
+          "description": "Where villages could cooperate or share resources",
+          "prompt": "Where could the villages work together or share resources, such as water, markets, equipment or training?"
+        },
+        "localWisdom": {
+          "title": "Local knowledge",
+          "description": "Traditional skills and know-how worth keeping",
+          "prompt": "What local knowledge and traditional skills do the villages have, and how could they be used or passed on?"
+        },
+        "waste": {
+          "title": "Waste and recycling",
+          "description": "How villages handle rubbish and where it fails",
+          "prompt": "How do the villages manage waste and rubbish, and which villages have the biggest problems with it?"
+        },
+        "safety": {
+          "title": "Safety and drugs",
+          "description": "Crime, drugs and accidents in the villages",
+          "prompt": "Do the villages report problems with safety, drugs, crime or accidents? Which villages, and what is being done?"
+        },
+        "funding": {
+          "title": "Funds and support",
+          "description": "Village funds, government support and how they are used",
+          "prompt": "What funds and outside support do the villages get (village funds, government programs, NGOs), and how well are they used?"
+        },
+        "leadership": {
+          "title": "Local leadership",
+          "description": "Who leads, and how decisions are made",
+          "prompt": "How are decisions made in each village, who leads, and how much do residents take part?"
+        },
+        "foodSecurity": {
+          "title": "Food security",
+          "description": "Whether families have enough food all year",
+          "prompt": "Do families in these villages have enough food throughout the year? Which villages and seasons are hardest?"
+        },
+        "disability": {
+          "title": "People with disabilities",
+          "description": "Support and barriers for people with disabilities",
+          "prompt": "What support do people with disabilities get in these villages, and what barriers do they face?"
+        },
+        "trends": {
+          "title": "What is getting worse",
+          "description": "Problems that are growing over time",
+          "prompt": "Which problems seem to be getting worse in these villages, and which are improving? What is driving the change?"
+        },
+        "villageProblems": {
+          "title": "Problems in one village",
+          "description": "The main problems of a village and their causes",
+          "prompt": "What are the main problems in [village name], what causes them, and who is affected most?",
+          "placeholder": "[village name]"
+        },
+        "villageResources": {
+          "title": "Resources of one village",
+          "description": "Groups, assets and skills in one village",
+          "prompt": "What resources, community groups and local skills does [village name] have?",
+          "placeholder": "[village name]"
+        },
+        "villageCompareTwo": {
+          "title": "Compare two villages",
+          "description": "Side by side: problems, resources and strengths",
+          "prompt": "Compare [village name] with [second village]: their problems, resources and strengths side by side.",
+          "placeholder": "[village name]"
+        },
+        "villagePriorities": {
+          "title": "Priorities for one village",
+          "description": "What one village should tackle first",
+          "prompt": "For [village name], which problems should be tackled first, and what could the village do with what it already has?",
+          "placeholder": "[village name]"
+        },
+        "villageIncome": {
+          "title": "Income in one village",
+          "description": "How people in a village earn and spend",
+          "prompt": "How do households in [village name] earn their income, what are their main costs, and how serious is debt there?",
+          "placeholder": "[village name]"
+        },
+        "villageHealth": {
+          "title": "Health in one village",
+          "description": "Health problems and care in one village",
+          "prompt": "What health problems are common in [village name], and what health services can people reach?",
+          "placeholder": "[village name]"
+        },
+        "villageWater": {
+          "title": "Water in one village",
+          "description": "Water sources and shortages in one village",
+          "prompt": "Where does [village name] get its water, and when and why does it run short?",
+          "placeholder": "[village name]"
+        },
+        "villageStory": {
+          "title": "Get to know a village",
+          "description": "History, people and way of life",
+          "prompt": "Tell me about [village name]: its history, its people, their way of life and what makes it special.",
+          "placeholder": "[village name]"
         }
-      }
+      },
+      "shuffle": "Show other questions"
     }
   },
   "evidence": {

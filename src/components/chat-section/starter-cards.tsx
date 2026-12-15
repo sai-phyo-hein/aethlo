@@ -1,21 +1,15 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { LucideIcon } from "lucide-react";
-import {
-  ChartColumn,
-  Droplets,
-  GitCompareArrows,
-  ListOrdered,
-  Map,
-  MapPin,
-  Network,
-  Sparkles,
-  Sprout,
-} from "lucide-react";
+import { Shuffle, Sparkles } from "lucide-react";
+import { pickStarterCards, type StarterAction, type StarterCard } from "./starter-pool";
 
 /**
  * Starter cards shown on an empty chat (first visit and after "New Chat").
  *
- * Weighted toward analysis: six of the eight cards ask for an analysis. Each
+ * The pool holds 50 questions, all at village level (the data covers single
+ * villages, so no sub-district, district or province questions). Each visit
+ * shows a random 8 of them, six of which ask for an analysis; "Show other
+ * questions" draws a new set. Each
  * card's title/description/prompt live under chat.starter.cards.<id> in the
  * locale files, so the prompt is sent in the language the user picked.
  *
@@ -25,26 +19,7 @@ import {
  *   cards.<id>.placeholder) for the user to type over, so it goes into the
  *   input box with the placeholder selected instead of being sent.
  */
-type StarterAction = "send" | "fill";
-type StarterKind = "analysis" | "explore";
 
-interface StarterCard {
-  id: string;
-  icon: LucideIcon;
-  kind: StarterKind;
-  action: StarterAction;
-}
-
-const STARTER_CARDS: StarterCard[] = [
-  { id: "overview", icon: ChartColumn, kind: "analysis", action: "send" },
-  { id: "topProblems", icon: ListOrdered, kind: "analysis", action: "send" },
-  { id: "compareDistricts", icon: GitCompareArrows, kind: "analysis", action: "send" },
-  { id: "rootCauses", icon: Network, kind: "analysis", action: "send" },
-  { id: "village", icon: MapPin, kind: "analysis", action: "fill" },
-  { id: "area", icon: Map, kind: "analysis", action: "fill" },
-  { id: "strengths", icon: Sprout, kind: "explore", action: "send" },
-  { id: "water", icon: Droplets, kind: "explore", action: "send" },
-];
 
 export interface StarterPick {
   prompt: string;
@@ -60,6 +35,8 @@ interface StarterCardsProps {
 
 export const StarterCards = ({ onPick, disabled = false }: StarterCardsProps) => {
   const { t } = useTranslation();
+  // Drawn once per empty chat (the component remounts on New Chat).
+  const [cards, setCards] = useState(() => pickStarterCards());
 
   const pick = (card: StarterCard) => {
     if (disabled) return;
@@ -87,7 +64,7 @@ export const StarterCards = ({ onPick, disabled = false }: StarterCardsProps) =>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {STARTER_CARDS.map((card) => {
+          {cards.map((card) => {
             const Icon = card.icon;
             const base = `chat.starter.cards.${card.id}`;
             return (
@@ -128,9 +105,20 @@ export const StarterCards = ({ onPick, disabled = false }: StarterCardsProps) =>
           })}
         </div>
 
-        <p className="mt-4 text-center text-xs text-zinc-500 dark:text-zinc-500">
-          {t("chat.starter.hint")}
-        </p>
+        <div className="mt-4 flex flex-col items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setCards(pickStarterCards())}
+            disabled={disabled}
+            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 disabled:opacity-50"
+          >
+            <Shuffle className="h-3.5 w-3.5" />
+            {t("chat.starter.shuffle")}
+          </button>
+          <p className="text-center text-xs text-zinc-500 dark:text-zinc-500">
+            {t("chat.starter.hint")}
+          </p>
+        </div>
       </div>
     </div>
   );
