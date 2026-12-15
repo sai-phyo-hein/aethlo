@@ -138,6 +138,10 @@ export function getCookingMessage(step: ThinkingStep, t: TFunction): string {
           ? pick(pool(t, "messages.synthesizer.completeQuality"), seed, { q: d.quality })
           : pick(pool(t, "messages.synthesizer.complete"), seed);
       }
+      // Several communities: one cook per village, then the plating.
+      if (d.stage === "communities" && typeof d.total === "number")
+        return pick(pool(t, "messages.synthesizer.communities"), seed, { done: d.done ?? 0, total: d.total });
+      if (d.stage === "overview") return pick(pool(t, "messages.synthesizer.overview"), seed, { total: d.total ?? "" });
       return pick(pool(t, "messages.synthesizer.running"), seed);
 
     default:

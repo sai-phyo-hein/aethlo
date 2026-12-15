@@ -69,23 +69,20 @@ import { ChatOpenAI } from "@langchain/openai";
 
 import { getReasoningLLM } from "../utils/model-setup";
 import { splitByCommunity } from "./aggregator";
-import { chunk, mapLimit, missingCommunities } from "./coverage";
+import { mapLimit } from "./coverage";
 import type { ChatTurn } from "../workflows/state";
 
 const MAP_REDUCE_COMMUNITY_THRESHOLD = 3;
 
-// Coverage-safe map-reduce (see coverage.ts):
-// - at most MAP_CONCURRENCY community summaries run at once, each retried
-//   once; a community whose summary still fails keeps a raw excerpt, so it
-//   is never dropped from the answer;
-// - above REDUCE_GROUP_SIZE communities (or REDUCE_MAX_CHARS of summaries)
-//   the summaries are first merged in groups that keep one entry per
-//   community, then the final answer is written from those;
-// - the final answer is checked for every community in scope, and repaired
-//   once if any is missing.
+// Fan-out for several communities (see synthesizeMapReduce):
+// - one agent call per community writes its full part of the answer, at
+//   most MAP_CONCURRENCY at once, each retried once; a community whose call
+//   still fails keeps a raw excerpt, so it is never dropped;
+// - one call writes the opening (direct answer + comparison) from all parts,
+//   trimmed evenly to OVERVIEW_INPUT_MAX_CHARS if they are very long;
+// - the answer is assembled in code, so no community is cut short.
 const MAP_CONCURRENCY = 6;
-const REDUCE_GROUP_SIZE = 10;
-const REDUCE_MAX_CHARS = 120_000;
+const OVERVIEW_INPUT_MAX_CHARS = 120_000;
 const FAILED_SUMMARY_EXCERPT_CHARS = 3_000;
 
 /** Communities a question must cover, with their display names. */
@@ -94,18 +91,8 @@ export interface CoverageScope {
   labels: Record<string, string>;
 }
 
-const GROUP_MERGE_SYSTEM_PROMPT = `You merge several per-community summaries into one shorter block, as an intermediate step of a larger multi-community answer. You are not writing the final answer.
-
-Rules:
-- Keep EVERY community as its own entry, under a heading with its exact name as given. Never merge two communities into one entry and never leave one out, even if it has no relevant information (then say so in one line).
-- Keep every fact, figure, name and relationship that bears on the question. Shorten wording, not content.
-- Do not compare communities, conclude or recommend; that happens later.
-- Write in the language the calling instruction specifies.`;
-
-const COVERAGE_REPAIR_SYSTEM_PROMPT = `You are fixing an answer that left out some communities the question was about. You get the question, the current answer, and the summaries of the missing communities.
-
-Return the COMPLETE corrected answer: the current answer with the missing communities worked in where they belong (in a comparison, table or ranking, add them there; otherwise add a short part for each). Keep everything else in the answer as it is. Name each community as given. If a community's summary says nothing relevant was found, say that briefly for it. Do not mention that the answer was corrected.
-Write in the language the calling instruction specifies.`;
+/** Progress of a multi-community answer, for the thinking steps. */
+export type SynthesisProgress = (p: { stage: "communities" | "overview"; done: number; total: number }) => Promise<void> | void;
 
 // Token budget constants — all in CHARACTERS (not tokens).
 // Estimate: ~3.5 chars per token for mixed Thai/English.
@@ -334,104 +321,42 @@ understand what's being asked, never what's true.
 
 **Always respond in the same language as the user's question.** If the question is in Thai, answer entirely in Thai. If in English, answer in English. Do not switch languages. The retrieved content is very often in a different language than the question (commonly Thai source content for an English question) — that is normal, and is NOT a signal to answer in the content's language; the question's language always wins.`;
 
-const COMMUNITY_SUMMARY_SYSTEM_PROMPT = `You are summarizing ONE community's (village/group's) retrieved knowledge-graph content, as one step of a larger multi-community answer. Your summary will be combined with other communities' summaries later — you are not writing the final answer, so do not address the user directly or write introductions/conclusions framed as a complete response.
+const COMMUNITY_PART_SYSTEM_PROMPT = `You are one of several agents answering a question that covers several communities (villages/groups). Each agent writes the part of the answer for ONE community; the parts are shown to the reader one after another, under each community's name, after a short opening written separately. You write the part for the community you are given.
 
 ## Your Job
 
-Read this ONE community's relationships, raw->canonical name links, and reference content,
-then write a dense, complete summary of everything in it that's relevant to the user's
-question. Treat this as compression, not selection — the goal is to preserve every fact,
-name, number, and connection that bears on the question, just stated efficiently, not to
-decide which facts are "important enough" to keep and discard the rest.
+Answer the question fully for THIS community, from its retrieved content (relationships, raw->canonical name links, and reference passages). Be thorough: this part is the reader's only source on this community, and nothing you leave out will appear anywhere else.
 
-The raw->canonical links matter for connecting reference content to relationships: a raw
-name is the exact surface form that appears verbatim in the reference content passages, while
-the matching canonical name is what the relationship lines use. When a passage mentions a raw
-name, treat it as supporting detail for whatever relationships involve that same name's
-canonical form — don't summarize the passage and the relationship as if they were unconnected.
+- Cover every aspect the question asks about. If it names several (for example water, land and agriculture; or problems and their causes), give each its own bold label or short sub-list, and for each one say what the problem or situation is, who is affected, the causes and specifics (places, groups, numbers, dates, amounts), and what is already being done about it, when the content says so.
+- If the content has nothing on an aspect the question asks about, say so in one line for that aspect ("No information on land issues was recorded."). If the community has nothing relevant at all, say so in one or two sentences.
+- Use the raw->canonical links to connect passages to relationships: a raw name is how a passage writes it, the canonical name is what relationship lines use.
+- Translate graph jargon into plain language. Never mention nodes, edges, canonical IDs, retrieval, agents or "this community's content".
 
-## What To Preserve
+## Format
 
-- Every named entity (person, group, organization, place) and what role/relationship it has
-- Every relationship's substance (what connects to what, and how) — translate graph jargon
-  (predicates, canonical IDs) into plain language as you go, the same as a full answer would
-- Any attribute, strength, or timing detail attached to a relationship (the "| weight: ...",
-  "| temporal_link: ..." style annotations) — these are real signal, not metadata to drop
-- Specific facts and figures from the reference content (the actual source passages) — these
-  often contain nuance, exact wording, or numbers the relationship lines alone compress away
-- If this community has little or no relevant content, say that explicitly and briefly —
-  "no relevant information found for this community" is itself a useful, complete summary,
-  not a failure to summarize
-
-## What NOT To Do
-
-- Do not write a conclusion, recommendation, or comparison to other communities — you don't
-  have visibility into other communities' content, and that synthesis happens in a later step
-- Do not pad with generic framing ("This community shows...", "In summary..."); every line
-  should carry information
-- Do not mention graph/database mechanics (nodes, edges, canonical IDs, "the aggregator")
+- Markdown: short paragraphs, bold labels, bullet lists. Do NOT start with a heading or the community's name (it is added above your part). Use no headings bigger than ####.
+- No introduction or conclusion for the whole answer, and no comparison with other communities: you cannot see them, and the opening does that.
 
 ## Language Rule
 
-**Write this summary in the language the calling instruction specifies — not necessarily
-the language of the retrieved content above.** The content you're summarizing is very
-often in a different language than the question (e.g. Thai source content for an English
-question) — that is normal and expected, and is NOT a signal to summarize in the content's
-language. Follow the explicit language instruction given to you for this call.`;
+**Write in the language the calling instruction specifies — not necessarily the language of the retrieved content.** Thai source content for an English question (or the reverse) is normal; follow the explicit instruction.`;
 
-const COMBINE_SUMMARIES_SYSTEM_PROMPT = `You are a Knowledge Answer Synthesizer. You will receive per-community summaries — each one already a dense compression of that community's retrieved knowledge-graph content — and must combine them into ONE full, complete answer to the user's original question.
+const OVERVIEW_SYSTEM_PROMPT = `You write the OPENING of an answer that covers several communities (villages/groups). Each community already has its own complete part, written by other agents; those parts are shown to the reader right after your opening, word for word, under the heading "Details by community". You get the question and all the parts.
 
-## Core Rule
+## Write only this
 
-Write for a human reader who knows nothing about graphs or about how these summaries were
-produced. Never mention "summaries", "communities" as a technical concept, canonical IDs, or
-any retrieval/pipeline mechanics — refer to villages/groups by their actual names/identities
-as the content does.
+1. **A direct answer** in 2-4 sentences: the overall picture across the communities, in terms of what the question asks.
+2. **Across communities**: the patterns, similarities and differences that matter for the question, naming communities as given (e.g. "Water shortage in the dry season affects Village 3, 6 and 8; only Village 4 reports land disputes"). When the question spans several aspects or asks to compare or rank, include ONE compact markdown table: one row per community, one short column per aspect (a few words each, "—" when nothing was found). Every community in the parts must be a row.
+3. **Only if the question asks why, or what to do**: a short reasoned section on the shared causes or priorities, grounded in the parts.
 
-## If Prior Conversation Is Included
+## Rules
 
-You may also be given a "Conversation Summary" and/or "Recent Conversation" block. These exist
-ONLY to resolve what the CURRENT question is referring to (words like "it", "that", "the
-above"). They are NOT a source of facts — never answer using something said in an earlier turn
-instead of the per-community summaries below. The summaries are authoritative for what
-currently exists; prior conversation only helps you understand what's being asked.
-
-## CRITICAL: No Results = No Answer
-
-If every per-community summary states no relevant information was found, you MUST state
-plainly that the knowledge graph has no information about the requested topic. Do not invent
-information to fill the gap.
-
-## How To Combine
-
-1. **Read every summary fully** before writing anything — the question may need information
-   from several communities, not just the first one.
-2. **Answer completely, not minimally.** Include every fact and connection from the summaries
-   that bears on the question, across every relevant community — a full answer is the default.
-3. **If the question is comparative** ("compare X and Y", "how do they differ"), structure the
-   answer to actually compare — explicitly note similarities AND differences across
-   communities, not just a list of separate per-community descriptions stitched together.
-   A community with little/no information is itself part of the comparison ("village 4 has no
-   recorded health program, unlike villages 1-3") — say so rather than omitting it.
-4. **Reason and propose solutions when warranted** — the same as a normal answer would: if the
-   question asks why something happens or what should be done, use the combined retrieved
-   content as the grounded foundation, then apply your own reasoning to explain or propose,
-   without inventing problems that aren't present in the summaries.
-5. **Stay grounded.** Every claim about what exists or happened must trace back to the
-   summaries. Your own reasoning connects and extends those facts; it doesn't replace them.
-
-## Output Format
-
-- Write the complete answer — as long as it needs to be to cover everything relevant across
-  all communities. Do not artificially shorten it.
-- Structure it for readability (headers, lists, a comparison table if that suits the
-  question) — multi-community answers usually benefit from clear structure.
-- Do not include sections titled "Limitations", "Data Sources", "Strategies", "Confidence
-  Level", or other meta-commentary about the retrieval process itself.
-
-## Language Rule
-
-**Always respond in the same language as the user's original question, exactly as stated in the explicit language instruction given to you for this call.** Per-community summaries should already be in that language, but if any individual summary drifted into a different one, do not mirror it — the question's language always wins over a summary's.`;
+- Do not retell each community in detail: the parts follow. Your job is the cross-community view.
+- Stay grounded in the parts; never invent problems or numbers.
+- If some communities have no information in the knowledge base, mention it in one sentence.
+- Use ## or ### headings at most; do not add a "Details by community" heading or per-community sections; do not say "see below" or describe how the answer was made.
+- If prior conversation is included, use it only to understand what the question refers to, never as a source of facts.
+- Respond in the language the calling instruction specifies.`;
 
 interface SynthesisResult {
   answer: string;
@@ -473,7 +398,8 @@ export class SynthesizerAgent {
     userQuery: string,
     aggregatedFilepath?: string | null,
     chatHistory?: ChatTurn[],
-    coverage?: CoverageScope
+    coverage?: CoverageScope,
+    onProgress?: SynthesisProgress
   ): Promise<SynthesisResult> {
     let content: string;
     let filesRead: number;
@@ -531,7 +457,7 @@ export class SynthesizerAgent {
       const effectiveSections: [string, string][] = cappedSections.length > 0
         ? cappedSections
         : [["all", truncateSection(content)] as [string, string]];
-      answer = await this.synthesizeMapReduce(userQuery, effectiveSections, historyBlock, coverageMode ? coverage : undefined);
+      answer = await this.synthesizeMapReduce(userQuery, effectiveSections, historyBlock, coverageMode ? coverage : undefined, onProgress);
     } else {
       answer = await this.synthesizeOneShot(userQuery, content, historyBlock);
     }
@@ -614,194 +540,131 @@ export class SynthesizerAgent {
   }
 
   /**
-   * Map-reduce path: summarize each community's section in parallel
-   * (map), then combine those summaries into the full answer with one
-   * final LLM call (reduce). Language is detected once and passed
-   * explicitly into both steps.
+   * Fan-out path for questions over several communities (or too much content
+   * for one call). Each community gets its own agent call that writes that
+   * community's full part of the answer, in parallel; one more call writes
+   * only the opening (direct answer and cross-community comparison). The
+   * answer is then put together in code: the opening, then every
+   * community's part word for word. No single call has to fit every
+   * community into its output, so none gets cut short or squeezed into a
+   * bullet, and every community with data is in the answer by construction.
    */
   private async synthesizeMapReduce(
     userQuery: string,
     sections: [string, string][],
     historyBlock: string,
-    coverage?: CoverageScope
+    coverage?: CoverageScope,
+    onProgress?: SynthesisProgress
   ): Promise<string> {
     const language = detectResponseLanguage(userQuery);
     const labels = coverage?.labels ?? {};
-    const summaries = await this.summarizeCommunitiesParallel(userQuery, sections, language);
+    const parts = await this.writeCommunityParts(userQuery, sections, language, labels, onProgress);
 
-    // Communities in scope that retrieval found nothing for: told to the
-    // final step so the answer says so, instead of silently skipping them.
+    // A single block (no community markers): its part is the answer.
+    if (parts.length === 1 && (sections[0][0] === "all" || sections[0][0] === "unknown")) return parts[0][1];
+
+    // Communities in scope that retrieval found nothing for: said once at
+    // the end instead of silently skipping them.
     const withData = new Set(sections.map(([cid]) => cid));
-    const noData = (coverage?.communityIds ?? []).filter((id) => !withData.has(id));
+    const noData = (coverage?.communityIds ?? []).filter((id) => !withData.has(id)).map((id) => displayName(id, labels));
 
-    const reduced = await this.reduceInGroups(userQuery, summaries, language, labels);
-    let answer = await this.combineSummaries(userQuery, reduced, language, historyBlock, {
-      mustCover: coverage ? sections.map(([cid]) => displayName(cid, labels)) : [],
-      noData: noData.map((id) => displayName(id, labels)),
-    });
+    await onProgress?.({ stage: "overview", done: parts.length, total: parts.length });
+    const overview = await this.writeOverview(userQuery, parts, language, historyBlock, noData);
 
-    if (coverage) {
-      const missing = missingCommunities(answer, Array.from(withData).filter((id) => id !== "all" && id !== "unknown"), labels);
-      if (missing.length) {
-        console.warn(`[Synthesizer] Answer left out ${missing.length} communit(ies): ${missing.join(", ")} — repairing`);
-        answer = await this.repairCoverage(userQuery, answer, summaries.filter(([cid]) => missing.includes(cid)), language, labels);
-      }
+    const thai = language === "Thai";
+    const out: string[] = [];
+    if (overview) out.push(overview.trim(), "");
+    out.push(`## ${thai ? "รายละเอียดแต่ละชุมชน" : "Details by community"}`, "");
+    for (const [name, text] of parts) out.push(`### ${name}`, "", stripLeadingHeading(text, name), "");
+    if (noData.length) {
+      out.push(
+        thai
+          ? `_ไม่พบข้อมูลในฐานความรู้สำหรับ: ${noData.join(", ")}_`
+          : `_No information was found in the knowledge base for: ${noData.join(", ")}._`
+      );
     }
-    return answer;
+    return out.join("\n").trim();
   }
 
   /**
-   * Many communities: merge summaries in groups (one entry per community
-   * kept) until they fit one final call. Returns [heading, text] pairs.
+   * One agent per community, MAP_CONCURRENCY at a time, each retried once.
+   * A community whose call still fails keeps a raw excerpt, so it is never
+   * dropped. Returns [display name, part] in the input order.
    */
-  private async reduceInGroups(
-    userQuery: string,
-    summaries: [string, string][],
-    language: string,
-    labels: Record<string, string>
-  ): Promise<[string, string][]> {
-    let blocks: [string, string][] = summaries.map(([cid, text]) => [displayName(cid, labels), text]);
-    const size = (b: [string, string][]) => b.reduce((n, [, t]) => n + t.length, 0);
-    let round = 0;
-    while ((blocks.length > REDUCE_GROUP_SIZE || size(blocks) > REDUCE_MAX_CHARS) && blocks.length > 1 && round < 3) {
-      round++;
-      const groups = chunk(blocks, REDUCE_GROUP_SIZE);
-      console.log(`[Synthesizer] Reduce round ${round}: ${blocks.length} blocks -> ${groups.length} groups`);
-      const llm = await this.getLLM();
-      blocks = await mapLimit(groups, MAP_CONCURRENCY, async (group, gi): Promise<[string, string]> => {
-        const names = group.map(([h]) => h);
-        const body = group.map(([h, t]) => `### ${h}\n${t}`).join("\n\n");
-        try {
-          const response = await withRetry(() => llm.invoke([
-            new SystemMessage({ content: GROUP_MERGE_SYSTEM_PROMPT }),
-            new HumanMessage({
-              content:
-                `**User's Question:** ${userQuery}\n\n**Summaries (${names.length} communities: ${names.join("; ")}):**\n\n${body}\n\n` +
-                `Merge these, keeping one entry per community. Write in ${language}.`,
-            }),
-          ]));
-          const text = contentText(response.content);
-          if (text) return [`Group ${round}.${gi + 1} (${names.join("; ")})`, text];
-        } catch (e) {
-          console.error(`[Synthesizer] Group merge failed, passing the group through unmerged: ${e}`);
-        }
-        return [`Group ${round}.${gi + 1}`, body];
-      });
-    }
-    return blocks;
-  }
-
-  /** One repair call that adds the missing communities; falls back to appending them. */
-  private async repairCoverage(
-    userQuery: string,
-    answer: string,
-    missing: [string, string][],
-    language: string,
-    labels: Record<string, string>
-  ): Promise<string> {
-    const missingBlock = missing.map(([cid, t]) => `### ${displayName(cid, labels)}\n${t}`).join("\n\n");
-    try {
-      const llm = await this.getLLM();
-      const response = await llm.invoke([
-        new SystemMessage({ content: COVERAGE_REPAIR_SYSTEM_PROMPT }),
-        new HumanMessage({
-          content:
-            `**Question:** ${userQuery}\n\n**Current answer:**\n\n${answer}\n\n` +
-            `**Summaries of the communities it left out:**\n\n${missingBlock}\n\n` +
-            `Return the complete corrected answer in ${language}.`,
-        }),
-      ]);
-      const fixed = contentText(response.content);
-      if (fixed && fixed.length >= answer.length * 0.8) return fixed;
-    } catch (e) {
-      console.error(`[Synthesizer] Coverage repair failed, appending the missing communities: ${e}`);
-    }
-    const lines = missing.map(([cid, t]) => `- **${displayName(cid, labels)}**: ${firstSentence(t)}`);
-    return `${answer}\n\n${lines.join("\n")}`;
-  }
-
-  /**
-   * Run one LLM call per community section, in parallel via Promise.all —
-   * mirroring the Python version's ThreadPoolExecutor pattern for the
-   * same independent I/O-bound work. Promise.all preserves input order in
-   * its output array regardless of completion order. Chat history is
-   * intentionally NOT passed into these calls.
-   */
-  private async summarizeCommunitiesParallel(
+  private async writeCommunityParts(
     userQuery: string,
     sections: [string, string][],
-    language: string
+    language: string,
+    labels: Record<string, string>,
+    onProgress?: SynthesisProgress
   ): Promise<[string, string][]> {
     const llm = await this.getLLM();
-
-    const summarizeOneOnce = async ([communityId, sectionText]: [string, string]): Promise<[string, string]> => {
-      const messages = [
-        new SystemMessage({ content: COMMUNITY_SUMMARY_SYSTEM_PROMPT }),
-        new HumanMessage({
-          content:
-            `**User's Question:** ${userQuery}\n\n` +
-            `**This community's retrieved content:**\n\n${sectionText}\n\n` +
-            `Summarize everything in this community's content that's relevant to the question, ` +
-            `following your instructions exactly. Write the summary in ${language}, regardless of ` +
-            `what language the retrieved content above is written in.`,
-        }),
-      ];
-      const response = await llm.invoke(messages);
-      return [communityId, contentText(response.content)];
-    };
-
-    // Bounded concurrency, one retry, and never drop a community: if its
-    // summary still fails (or comes back empty), pass a raw excerpt on.
-    return mapLimit(sections, MAP_CONCURRENCY, async (section): Promise<[string, string]> => {
+    let done = 0;
+    await onProgress?.({ stage: "communities", done, total: sections.length });
+    return mapLimit(sections, MAP_CONCURRENCY, async ([cid, text]): Promise<[string, string]> => {
+      const name = displayName(cid, labels);
+      let part = "";
       try {
-        const [cid, summary] = await withRetry(() => summarizeOneOnce(section));
-        if (summary) return [cid, summary];
+        const response = await withRetry(() =>
+          llm.invoke([
+            new SystemMessage({ content: COMMUNITY_PART_SYSTEM_PROMPT }),
+            new HumanMessage({
+              content:
+                `**User's Question:** ${userQuery}\n\n` +
+                `**Community:** ${name}\n\n` +
+                `**This community's retrieved content:**\n\n${text}\n\n` +
+                `Write this community's complete part of the answer, following your instructions exactly. ` +
+                `Write it in ${language}, regardless of what language the retrieved content above is written in.`,
+            }),
+          ])
+        );
+        part = contentText(response.content);
       } catch (e) {
-        console.error(`[Synthesizer] Summary failed for community ${section[0]}, using an excerpt: ${e}`);
+        console.error(`[Synthesizer] Part failed for community ${cid}, using an excerpt: ${e}`);
       }
-      return [section[0], `(Excerpt of retrieved content; not summarized)\n${section[1].slice(0, FAILED_SUMMARY_EXCERPT_CHARS)}`];
+      done++;
+      await onProgress?.({ stage: "communities", done, total: sections.length });
+      return [name, part || `(Excerpt of retrieved content)\n${text.slice(0, FAILED_SUMMARY_EXCERPT_CHARS)}`];
     });
   }
 
   /**
-   * Final reduce step: combine all per-community summaries into one full
-   * answer. Single LLM call — its input is the SUM of summaries, not raw
-   * content, so it stays bounded regardless of community count.
+   * The opening of a multi-community answer: a direct answer and the
+   * cross-community picture. It reads every community's part (trimmed
+   * evenly if they are very long) but does not repeat them.
    */
-  private async combineSummaries(
+  private async writeOverview(
     userQuery: string,
-    summaries: [string, string][],
+    parts: [string, string][],
     language: string,
     historyBlock: string,
-    scope: { mustCover: string[]; noData: string[] } = { mustCover: [], noData: [] }
+    noData: string[]
   ): Promise<string> {
-    const summaryBlock = summaries
-      .map(([cid, summary]) => `### Community: ${cid}\n${summary}`)
-      .join("\n\n");
-    const scopeBlock =
-      (scope.mustCover.length
-        ? `\n\n**Communities this answer must cover (${scope.mustCover.length}), each by name:** ${scope.mustCover.join("; ")}.` +
-          ` In a comparison or ranking, include every one of them.`
-        : "") +
-      (scope.noData.length
-        ? `\n\n**Communities in scope with no information in the knowledge base:** ${scope.noData.join("; ")}.` +
-          ` Say briefly that nothing was found for them; do not guess.`
-        : "");
-
-    const llm = await this.getLLM();
-    const messages = [
-      new SystemMessage({ content: COMBINE_SUMMARIES_SYSTEM_PROMPT }),
-      new HumanMessage({
-        content:
-          `${historyBlock ? historyBlock + "\n\n" : ""}**Question:** ${userQuery}\n\n` +
-          `**Per-community summaries:**\n\n${summaryBlock}${scopeBlock}\n\n` +
-          `Combine these into one full, complete answer to the question above, ` +
-          `following the system instructions exactly. Respond in ${language}.`,
-      }),
-    ];
-    const response = await withRetry(() => llm.invoke(messages));
-    return contentText(response.content);
+    const total = parts.reduce((n, [, t]) => n + t.length, 0);
+    const cap = total > OVERVIEW_INPUT_MAX_CHARS ? Math.floor(OVERVIEW_INPUT_MAX_CHARS / parts.length) : Infinity;
+    const body = parts.map(([name, t]) => `### ${name}\n${t.length > cap ? t.slice(0, cap) + "\n[...]" : t}`).join("\n\n");
+    try {
+      const llm = await this.getLLM();
+      const response = await withRetry(() =>
+        llm.invoke([
+          new SystemMessage({ content: OVERVIEW_SYSTEM_PROMPT }),
+          new HumanMessage({
+            content:
+              `${historyBlock ? historyBlock + "\n\n" : ""}**Question:** ${userQuery}\n\n` +
+              `**Each community's part of the answer (${parts.length}), shown to the reader after your opening:**\n\n${body}` +
+              (noData.length ? `\n\n**Communities in scope with no information in the knowledge base:** ${noData.join("; ")}.` : "") +
+              `\n\nWrite only the opening, following your instructions exactly. Respond in ${language}.`,
+          }),
+        ])
+      );
+      return contentText(response.content);
+    } catch (e) {
+      // The parts still answer the question; the opening is a bonus.
+      console.error(`[Synthesizer] Overview failed, answering with the community parts only: ${e}`);
+      return "";
+    }
   }
+
 
   /**
    * Count retrieved items in the aggregator's community-grouped format —
@@ -890,8 +753,14 @@ async function withRetry<T>(fn: () => Promise<T>, waitMs = 1500): Promise<T> {
   }
 }
 
-function firstSentence(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  const m = flat.match(/^(.{20,300}?[.!?。])\s/);
-  return m ? m[1] : flat.slice(0, 300);
+
+/** Drop a heading or bold line repeating the community's name at the top of its part. */
+function stripLeadingHeading(text: string, name: string): string {
+  const lines = text.trim().split("\n");
+  const first = (lines[0] || "").replace(/^#+\s*|\*\*/g, "").trim();
+  const bare = name.replace(/\s*\(.*\)$/, "").trim();
+  if (lines.length > 1 && first && (first === name || first === bare || /^#{1,6}\s/.test(lines[0]))) {
+    return lines.slice(1).join("\n").trim();
+  }
+  return text.trim();
 }

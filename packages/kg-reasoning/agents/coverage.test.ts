@@ -103,7 +103,7 @@ describe("SynthesizerAgent coverage", () => {
         invoke.mockReset();
     });
 
-    it("never drops a community whose summary fails, and repairs an answer that skips one", async () => {
+    it("never drops a community whose agent fails, and names the ones with no data", async () => {
         const fs = await import("fs/promises");
         const os = await import("os");
         const path = await import("path");
@@ -115,18 +115,13 @@ describe("SynthesizerAgent coverage", () => {
             const sys = String(messages[0].content);
             const user = String(messages[1].content);
             seen.push(sys.slice(0, 40));
-            if (sys.startsWith("You are summarizing ONE community")) {
+            if (sys.startsWith("You are one of several agents")) {
                 if (user.includes("fact about v2")) throw new Error("rate limited");
-                return { content: user.includes("v1") ? "v1 summary." : "v3 summary." };
+                return { content: user.includes("v1") ? "v1 part." : "v3 part." };
             }
-            if (sys.startsWith("You are fixing an answer")) {
-                expect(user).toContain("Village Two");
-                return { content: "Village One: x. Village Two: y. Village Three: z. Complete answer with everything kept." };
-            }
-            // Final combine: lists all three, but "forgets" v2.
-            expect(user).toContain("must cover (3)");
-            expect(user).toContain("Village Four (v4)"); // in scope, no data
-            return { content: "Village One: x. Village Three: z. Complete answer." };
+            // The opening sees every part and the community with no data.
+            expect(user).toContain("Village Four (v4)");
+            return { content: "Opening." };
         });
 
         const { SynthesizerAgent } = await import("./synthesizer");
@@ -135,8 +130,9 @@ describe("SynthesizerAgent coverage", () => {
             communityIds: ["v1", "v2", "v3", "v4"],
             labels: { v1: "Village One", v2: "Village Two", v3: "Village Three", v4: "Village Four" },
         });
-        expect(res.answer).toContain("Village Two");
-        // v2's summary was tried twice (retry), then passed on as an excerpt.
-        expect(seen.filter((s) => s.startsWith("You are summarizing ONE")).length).toBe(4);
+        expect(res.answer).toContain("### Village Two (v2)");
+        expect(res.answer).toContain("Village Four (v4)");
+        // v2's part was tried twice (retry), then passed on as an excerpt.
+        expect(seen.filter((s) => s.startsWith("You are one of several agents")).length).toBe(4);
     }, 15000);
 });

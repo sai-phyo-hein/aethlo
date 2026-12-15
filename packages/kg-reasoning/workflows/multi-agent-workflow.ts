@@ -1060,7 +1060,19 @@ export async function synthesizerNode(
             resolvedChatHistory,
             coverageIds.length >= 2
                 ? { communityIds: coverageIds, labels: state.preprocessor_community_labels || {} }
-                : undefined
+                : undefined,
+            // Several communities: one agent per community, then the opening.
+            async (p) => {
+                await streamCallback?.({
+                    type: "node_progress",
+                    node: "synthesizer",
+                    message:
+                        p.stage === "communities"
+                            ? `Writing each community's part (${p.done}/${p.total})...`
+                            : `Writing the overview across ${p.total} communities...`,
+                    details: { stage: p.stage, done: p.done, total: p.total },
+                });
+            }
         );
 
         // Update state with synthesizer results

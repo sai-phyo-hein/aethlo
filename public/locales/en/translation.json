@@ -350,6 +350,8 @@
         "complete": ["All mixed together", "Everything's combined", "One big pot now"]
       },
       "synthesizer": {
+        "communities": ["One cook per village · {{done}}/{{total}} plated", "Each village gets its own cook · {{done}}/{{total}}"],
+        "overview": ["Arranging {{total}} plates on one table...", "Putting the {{total}} dishes side by side..."],
         "running": ["Plating the final dish...", "Getting it on the plate...", "Finishing touches...", "Almost ready to serve..."],
         "completeQuality": ["Dish is ready · {{q}}", "Served — {{q}}", "On the table · {{q}}", "Plated and ready: {{q}}"],
         "complete": ["Dish is ready", "Plated and served", "It's on the table", "Dinner's served"]
