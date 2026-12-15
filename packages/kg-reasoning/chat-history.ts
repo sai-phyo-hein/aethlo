@@ -52,6 +52,8 @@ export interface ChatTurnRow {
     mode?: string;
     // The plan built on a Plan-mode turn (see agents/planner.ts), parsed.
     plan?: unknown;
+    // Clickable follow-up questions shown under the answer.
+    suggestions?: string[];
 }
 
 export interface SessionMeta {
@@ -229,6 +231,7 @@ export const handler = async (event: FunctionUrlEvent) => {
                     aggregatedS3Path: it.aggregatedS3Path ? String(it.aggregatedS3Path) : undefined,
                     mode: it.mode ? String(it.mode) : undefined,
                     plan: parsePlanJson(it.planJson),
+                    suggestions: Array.isArray(it.suggestions) ? it.suggestions.map(String).slice(0, 4) : undefined,
                 }));
             return json(200, { turns });
         }

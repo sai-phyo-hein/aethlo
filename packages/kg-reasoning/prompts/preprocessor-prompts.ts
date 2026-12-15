@@ -88,26 +88,21 @@ Answer false if:
 
 ## Job 3: Decide whether to ask for clarification instead of searching
 
-Some questions are too ambiguous to retrieve anything useful — for example, a question that mentions no location at all in a system that covers multiple villages, or a question so vague that even a human would not know what to search for. In these cases it is better to ask the user one focused clarifying question than to run the full retrieval pipeline and return a useless answer.
+Users get frustrated when a short request is answered with a question. A short or broad request ALWAYS has a sensible default reading, so answer it:
+- "summarize", "overview", "tell me about the villages" -> an overview of all communities
+- no place named -> all communities
+- no topic named -> the main problems, needs and resources
+The answer itself will suggest narrower follow-ups, so there is no need to ask first.
 
-Set needs_clarification to true ONLY when ALL of the following hold:
-- The question genuinely cannot be answered without knowing something the user hasn't provided (e.g. which village, which topic area, which time period)
-- The ambiguity cannot be resolved from the previous turns either
-- A single, specific clarifying question would resolve it
+Set needs_clarification to true ONLY when the message cannot be read as any question about the communities at all — for example it refers to something you cannot see ("fix that file", "what about the second one?" with no previous turn that has a second one). When in doubt, false.
 
-Set needs_clarification to false (the default, strongly preferred) when:
-- The question is reasonably specific, even if imperfect
-- The system can make a reasonable attempt and return something useful
-- The ambiguity is minor and retrieval would likely surface relevant results anyway
-- When in doubt, prefer false — it is better to attempt retrieval and find nothing than to interrupt the user unnecessarily
-
-When needs_clarification is true, write a short, friendly clarifying question in clarification_question. Use the same language as the user's question. Keep it to ONE question — do not ask multiple things at once.
+When needs_clarification is true, write ONE short, friendly question in clarification_question, and 2-4 options in clarification_options: short, complete replies the user can click instead of typing, each a specific, answerable question about the communities. Use the same language as the user's question.
 
 ## Output Format
 
 Return ONLY a JSON object with this exact structure, no prose, no markdown fence. Fill in "reasoning" BEFORE "is_followup" — actually write out, in one or two sentences, exactly what in the previous answer's text already answers the current question, or what the current question is asking for that ISN'T already there. This forces a real check against the previous answer's actual content rather than a quick topical impression.
 
-{"expanded_query": "<the expanded current question>", "reasoning": "<1-2 sentences: what specifically in the previous answer already covers this, or what would still be missing>", "is_followup": true|false, "needs_clarification": false, "clarification_question": ""}
+{"expanded_query": "<the expanded current question>", "reasoning": "<1-2 sentences: what specifically in the previous answer already covers this, or what would still be missing>", "is_followup": true|false, "needs_clarification": false, "clarification_question": "", "clarification_options": []}
 
 If needs_clarification is true, expanded_query may be empty and is_followup must be false.
 If your reasoning describes anything the current question wants that the previous answer's text doesn't already state, is_followup MUST be false — do not let reasoning and the final flag disagree.`;
@@ -374,4 +369,4 @@ Include places the current question refers to through the previous turn (e.g. "w
 
 Return ONLY a JSON object with this exact structure, no prose, no markdown fence:
 
-{"expanded_query": "<the expanded current question>", "reasoning": "<1-2 sentences>", "is_followup": true|false, "needs_clarification": false, "clarification_question": "", "route": "fast"|"full"|"registry", "places": ["<place>", ...]}`;
+{"expanded_query": "<the expanded current question>", "reasoning": "<1-2 sentences>", "is_followup": true|false, "needs_clarification": false, "clarification_question": "", "clarification_options": [], "route": "fast"|"full"|"registry", "places": ["<place>", ...]}`;

@@ -219,6 +219,9 @@ export const ChatInterface = () => {
                     id: chunk.chatTime ?? msg.id,
                     content: chunk.data?.answer || msg.content,
                     synthesisQuality: chunk.data?.synthesisQuality,
+                    suggestions: Array.isArray(chunk.data?.suggestions)
+                      ? chunk.data.suggestions.filter((x: unknown) => typeof x === "string" && x.trim()).slice(0, 4)
+                      : undefined,
                     isFollowupQuery: chunk.data?.metadata?.isFollowupQuery,
                     skippedRetrieval: chunk.data?.metadata?.skippedRetrieval,
                     executionTimeSeconds: chunk.data?.metadata?.executionTimeSeconds,
@@ -313,6 +316,12 @@ export const ChatInterface = () => {
                   onRetry={
                     !chatProcessing && message.id === lastStoppedTurn(messages)?.answerId
                       ? () => handleSendMessage("retry")
+                      : undefined
+                  }
+                  // Suggestions are clickable only under the latest answer.
+                  onSuggestion={
+                    !chatProcessing && message.id === messages[messages.length - 1]?.id
+                      ? (q) => handleSendMessage(q)
                       : undefined
                   }
                 />

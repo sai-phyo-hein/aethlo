@@ -244,6 +244,8 @@ export interface MultiAgentState {
     // ===== Synthesizer Outputs =====
     finalAnswer: string;
     synthesisQuality: string;
+    /** Clickable follow-up questions (or a clarifying question's options) shown under the answer. */
+    suggestions: string[];
     filesRead: number;
     resultsAnalyzed: number;
 
@@ -349,6 +351,7 @@ export function createInitialState(params: {
         aggregatedResultCount: 0,
         finalAnswer: "",
         synthesisQuality: "",
+        suggestions: [],
         filesRead: 0,
         resultsAnalyzed: 0,
 

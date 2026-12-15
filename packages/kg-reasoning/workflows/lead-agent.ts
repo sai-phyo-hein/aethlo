@@ -93,6 +93,8 @@ export type LeadEvent = { type: string; node: string; message: string; details?:
 export interface LeadResult {
     answer: string;
     clarification: boolean;
+    /** Clickable follow-ups (or, with a clarification, its options). */
+    suggestions: string[];
     /** Findings in the aggregator's file format, for the evidence view, follow-ups and the planner. */
     findings: string;
     labels: Record<string, string>;
@@ -167,7 +169,8 @@ ${catalogTable(villages, params.locations)}
 
 - **search_passages**: a quick look at the best passages, across all villages or only some. Use it to scout, to check a fact, or to answer a question about one or two villages.
 - **spawn_village_workers**: one worker per village, each with its own search and its own report on the task you give. Use it whenever the answer needs several villages covered properly (comparisons, "which villages…", anything about a ตำบล or all villages). List EVERY village the question is about (or "ALL"); none is skipped, extra villages simply wait their turn. Their full reports are shown to the reader after your final answer; you see a shortened copy.
-${params.hasGraph ? "- **graph_analysis**: runs the knowledge-graph analysis for a question and returns its findings, grouped by village. Use it for relationships and causes, or when passages are not enough.\n" : ""}${params.hasPrevious ? "- **read_previous_findings**: the findings gathered for the previous question.\n" : ""}- **ask_clarifying_question**: only when the question cannot be answered usefully without more detail from the user.
+${params.hasGraph ? "- **graph_analysis**: runs the knowledge-graph analysis for a question and returns its findings, grouped by village. Use it for relationships and causes, or when passages are not enough.\n" : ""}${params.hasPrevious ? "- **read_previous_findings**: the findings gathered for the previous question.\n" : ""}- **suggest_follow_ups**: 2-4 follow-up questions shown to the user as buttons under your answer; one click asks it. Free (does not use up a round); call it in the same round as other tools or just before your reply.
+- **ask_clarifying_question**: a LAST resort, with 2-4 clickable options. Only when the message cannot be read as any question about the communities (e.g. it refers to something you cannot see). Never for a short or broad request: answer it as described below.
 
 ## Limits for this answer
 
@@ -175,6 +178,11 @@ At most ${limits.steps} rounds of tool calls, ${limits.searches} passage searche
 
 ## How to answer
 
+- Never answer with only a question. A short or vague request ("summarize", "tell me about the villages", "what problems are there?") has a sensible default: answer it, then help the user narrow down.
+- **Broad questions** (no specific problem, or "all villages" in general terms, without explicitly asking to cover every village one by one): give a SHORT overview that costs little and reads in about a minute: the registry facts that matter, and the main themes from ONE search across all villages, naming which villages each theme shows up in. Do NOT send workers to every village for this. Then call suggest_follow_ups with 3-4 focused questions, each about ONE specific problem in a SMALL set of 2-4 named villages where your search showed it (e.g. "Compare water shortage in บ้านA หมู่ 3, บ้านB หมู่ 5 and บ้านC หมู่ 8 and what could fix it"). End your reply with one short line saying a focused question gives a deeper answer that is quicker to read.
+- **Explicit every-village requests** ("compare all villages", "each village's …", "list the problems of every หมู่"): do what was asked: village workers for every village.
+- **Focused questions** (a specific problem, a few villages): go deep; it is fine to spend more here (village workers for those villages, graph analysis for causes).
+- After a deep answer, you may also suggest 2-3 natural next questions with suggest_follow_ups.
 - Decide first what the question needs. Registry-only questions need no tools. A question about one village usually needs one search. A question about several villages needs village workers for all of them.
 - ${params.mustGather ? "Plan mode: the answer will be turned into a community plan, so ALWAYS gather evidence (village workers or graph analysis) before answering, even for a broad question." : "Do not gather more than the question needs."}
 - When you are done, reply with the answer itself (no tool call). Respond in the same language as the user's question (Thai or English), in markdown.
@@ -213,10 +221,19 @@ export function leadTools(opts: { hasGraph: boolean; hasPrevious: boolean }) {
             ["task", "villages"]
         ),
         fn(
+            "suggest_follow_ups",
+            "Offer 2-4 follow-up questions as buttons under the answer. Each is a complete question in the user's language, specific (one problem, 2-4 named villages), as the user would type it.",
+            { suggestions: { type: "array", items: { type: "string" } } },
+            ["suggestions"]
+        ),
+        fn(
             "ask_clarifying_question",
-            "Ask the user one short question instead of answering, when the question cannot be answered usefully as asked.",
-            { question: { type: "string" } },
-            ["question"]
+            "Last resort: ask one short question instead of answering, with 2-4 options the user can click. Only when the message cannot be read as any question about the communities.",
+            {
+                question: { type: "string" },
+                options: { type: "array", items: { type: "string" }, description: "2-4 short, complete replies the user can click, in the user's language." },
+            },
+            ["question", "options"]
         ),
     ];
     if (opts.hasGraph) {
@@ -310,6 +327,18 @@ function resolveKeys(raw: unknown, villages: Village[]): { picked: Village[]; un
         else if (!picked.includes(v)) picked.push(v);
     }
     return { picked, unknown };
+}
+
+/** 2-4 distinct, non-empty, reasonably short options. */
+export function cleanOptions(raw: unknown): string[] {
+    const list = Array.isArray(raw) ? raw : [];
+    const out: string[] = [];
+    for (const x of list) {
+        const t = String(x ?? "").trim().replace(/\s+/g, " ");
+        if (t && t.length <= 300 && !out.includes(t)) out.push(t);
+        if (out.length === 4) break;
+    }
+    return out;
 }
 
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + "\n[...]" : s);
@@ -466,6 +495,7 @@ export async function runLeadAgent(params: {
 
     let answer = "";
     let clarification = false;
+    let suggestions: string[] = [];
     let reminded = false;
 
     for (let step = 0; ; step++) {
@@ -476,8 +506,18 @@ export async function runLeadAgent(params: {
         }
         await emit({ type: "node_start", node: "lead", message: step === 0 ? "Planning the answer" : "Deciding the next step", details: { step: step + 1 } });
         const response = await deps.lead.invoke(messages);
-        const calls = finalCall ? [] : response.tool_calls ?? [];
+        const allCalls = response.tool_calls ?? [];
         const text = contentText(response.content);
+        // Follow-up suggestions are free: kept from any round, the last one too.
+        const suggestCalls = allCalls.filter((c) => c.name === "suggest_follow_ups");
+        for (const c of suggestCalls) suggestions = cleanOptions(c.args?.suggestions);
+        const calls = finalCall ? [] : allCalls.filter((c) => c.name !== "suggest_follow_ups");
+
+        if (!calls.length && !text && suggestCalls.length && !finalCall) {
+            messages.push(new AIMessage({ content: "", tool_calls: suggestCalls.map((c, i) => ({ id: c.id || `s_${step}_${i}`, name: c.name, args: c.args ?? {} })) }));
+            suggestCalls.forEach((c, i) => messages.push(new ToolMessage({ tool_call_id: c.id || `s_${step}_${i}`, content: "Saved. Now write your reply." })));
+            continue;
+        }
 
         if (!calls.length) {
             const gatheredAnything = usage.searches + usage.workerRounds + usage.graph > 0;
@@ -498,6 +538,8 @@ export async function runLeadAgent(params: {
         if (clar) {
             answer = String(clar.args?.question || text || "");
             clarification = !!answer;
+            const options = cleanOptions(clar.args?.options);
+            if (options.length) suggestions = options;
             await emit({ type: "node_complete", node: "lead", message: "Asking you to clarify", details: { action: "clarify" } });
             break;
         }
@@ -509,7 +551,8 @@ export async function runLeadAgent(params: {
             message: `Next: ${actions.join(", ")}`,
             details: { action: actions.includes("spawn_village_workers") ? "workers" : actions.includes("graph_analysis") ? "graph" : actions.includes("read_previous_findings") ? "previous" : "search" },
         });
-        messages.push(new AIMessage({ content: text, tool_calls: calls.map((c, i) => ({ id: c.id || `call_${step}_${i}`, name: c.name, args: c.args ?? {} })) }));
+        messages.push(new AIMessage({ content: text, tool_calls: [...calls, ...suggestCalls].map((c, i) => ({ id: c.id || `call_${step}_${i}`, name: c.name, args: c.args ?? {} })) }));
+        suggestCalls.forEach((c, i) => messages.push(new ToolMessage({ tool_call_id: c.id || `call_${step}_${calls.length + i}`, content: "Saved." })));
         for (const [i, c] of calls.entries()) {
             await stopPoint();
             const result = await callTool(c.name, c.args ?? {});
@@ -540,6 +583,7 @@ export async function runLeadAgent(params: {
     return {
         answer,
         clarification,
+        suggestions,
         findings: findingsFile(question, gathered, labels),
         labels,
         workedVillages: withReports.map((v) => v.id),

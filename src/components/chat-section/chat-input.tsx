@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef, KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { Button } from "@/components/ui/button";
-import { Send, Square } from "lucide-react";
+import { ArrowUp } from "lucide-react";
 import { LaserBorder } from "@/components/ui/laser-border";
 import { useChatStore } from "@/store/useChatStore";
 import { ModeToggle } from "./mode-toggle";
@@ -24,6 +23,13 @@ interface ChatInputProps {
   disabled?: boolean;
   prefill?: ChatInputPrefill | null;
 }
+
+// Send takes the colour of the chat mode, like the mode picker's icon.
+const SEND_STYLE = {
+  ask: "bg-gradient-to-b from-[#5cc3ac] to-[#3d9684] shadow-sm shadow-[#3d9684]/30 focus-visible:ring-[#4bb09a]",
+  plan: "bg-gradient-to-b from-amber-400 to-amber-600 shadow-sm shadow-amber-600/30 focus-visible:ring-amber-500",
+  edit: "bg-gradient-to-b from-violet-400 to-violet-600 shadow-sm shadow-violet-600/30 focus-visible:ring-violet-500",
+} as const;
 
 export const ChatInput = ({ onSend, onStop, disabled = false, prefill }: ChatInputProps) => {
   const { t } = useTranslation();
@@ -107,25 +113,30 @@ export const ChatInput = ({ onSend, onStop, disabled = false, prefill }: ChatInp
           <div className="flex items-center justify-between gap-2 px-2 pb-1.5">
             <ModeToggle disabled={disabled} />
             {disabled && onStop ? (
-              <Button
+              <button
+                type="button"
                 onClick={onStop}
                 aria-label={t("chat.stop")}
                 title={t("chat.stop")}
-                className="h-8 w-8 rounded-lg bg-zinc-900 hover:bg-zinc-700 dark:bg-zinc-100 dark:hover:bg-zinc-300"
-                size="icon"
+                className="group relative grid h-9 w-9 shrink-0 place-items-center rounded-full bg-zinc-100 text-zinc-700 ring-1 ring-inset ring-zinc-200 transition-all duration-150 hover:bg-zinc-200 hover:text-zinc-900 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4bb09a] dark:bg-zinc-700/70 dark:text-zinc-200 dark:ring-zinc-600 dark:hover:bg-zinc-600 dark:hover:text-white"
               >
-                <Square className="h-3.5 w-3.5 fill-current text-white dark:text-zinc-900" />
-              </Button>
+                {/* A thin arc circles the button while the answer is being made. */}
+                <svg className="pointer-events-none absolute inset-0 h-9 w-9 animate-spin [animation-duration:1.4s]" viewBox="0 0 36 36" aria-hidden="true">
+                  <circle cx="18" cy="18" r="16.5" fill="none" stroke="#4bb09a" strokeWidth="2" strokeLinecap="round" strokeDasharray="26 78" />
+                </svg>
+                <span className="h-3 w-3 rounded-[3px] bg-current transition-transform group-hover:scale-110" />
+              </button>
             ) : (
-              <Button
+              <button
+                type="button"
                 onClick={handleSend}
                 aria-label={t("chat.send")}
+                title={t("chat.send")}
                 disabled={!input.trim() || disabled}
-                className="h-8 w-8 rounded-lg bg-[#4bb09a] hover:bg-[#3d9684] disabled:bg-zinc-600 disabled:opacity-50"
-                size="icon"
+                className={`grid h-9 w-9 shrink-0 place-items-center rounded-full text-white transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-zinc-800 disabled:cursor-not-allowed disabled:bg-none disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none dark:disabled:bg-zinc-700 dark:disabled:text-zinc-500 enabled:hover:-translate-y-px enabled:hover:shadow-md enabled:active:translate-y-0 enabled:active:scale-95 ${SEND_STYLE[chatMode]}`}
               >
-                <Send className="h-4 w-4 text-white" />
-              </Button>
+                <ArrowUp className="h-[18px] w-[18px]" strokeWidth={2.5} />
+              </button>
             )}
           </div>
         </div>

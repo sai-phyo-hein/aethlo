@@ -69,6 +69,8 @@ export interface ChatTurnRow {
   mode?: string;
   /** The plan built on a Plan-mode turn (a CommunityPlan). */
   plan?: unknown;
+  /** Clickable follow-up questions shown under the answer. */
+  suggestions?: string[];
 }
 
 /**

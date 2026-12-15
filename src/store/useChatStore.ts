@@ -31,6 +31,8 @@ export interface Message {
   stopped?: boolean;
   /** Assistant turn that produced a plan: shows a "View plan" link. */
   hasPlan?: boolean;
+  /** Follow-up questions (or a clarifying question's options), one click to ask. */
+  suggestions?: string[];
 }
 
 /** Where the plan panel stands for the current session. */
@@ -95,6 +97,7 @@ function turnsToMessages(turns: ChatTurnRow[]): Message[] {
       timestamp: new Date(turn.chatTime),
       ...modeOf(turn),
       ...(isCommunityPlan(turn.plan) ? { hasPlan: true } : {}),
+      ...(Array.isArray(turn.suggestions) && turn.suggestions.length ? { suggestions: turn.suggestions.map(String) } : {}),
     });
   });
   return messages;

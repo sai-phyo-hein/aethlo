@@ -1,7 +1,7 @@
 import { Message, ThinkingStep } from "./index";
 import { MessageFloatingToolbar } from "./message-floating-toolbar";
 import { NODE_EMOJI, getCookingLabel, getCookingMessage, getCookingSummary } from "./cooking-thinking";
-import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, ClipboardList, CircleStop, RotateCcw } from "lucide-react";
+import { CornerDownRight, User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, ClipboardList, CircleStop, RotateCcw } from "lucide-react";
 import { useChatStore } from "@/store/useChatStore";
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
@@ -13,6 +13,8 @@ interface ChatMessageProps {
   message: Message;
   /** Stopped answers: send the stopped question again. */
   onRetry?: () => void;
+  /** Latest answer only: ask one of its suggested follow-ups. */
+  onSuggestion?: (question: string) => void;
 }
 
 const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
@@ -64,7 +66,7 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
   );
 };
 
-export const ChatMessage = ({ message, onRetry }: ChatMessageProps) => {
+export const ChatMessage = ({ message, onRetry, onSuggestion }: ChatMessageProps) => {
   const { t } = useTranslation();
   const isUser = message.role === "user";
   const [isHovered, setIsHovered] = useState(false);
@@ -169,6 +171,21 @@ export const ChatMessage = ({ message, onRetry }: ChatMessageProps) => {
             </div>
           </div>
         </div>
+        {!isUser && onSuggestion && message.suggestions && message.suggestions.length > 0 && (
+          <div className="mt-2 flex flex-col items-start gap-1.5" aria-label={t("chat.suggestions")}>
+            {message.suggestions.map((q) => (
+              <button
+                key={q}
+                type="button"
+                onClick={() => onSuggestion(q)}
+                className="group flex max-w-full items-start gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-1.5 text-left text-[13px] leading-snug text-zinc-700 shadow-sm transition-all hover:-translate-y-px hover:border-[#4bb09a]/60 hover:text-zinc-900 hover:shadow active:translate-y-0 dark:border-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-200 dark:hover:border-[#4bb09a]/60 dark:hover:text-white"
+              >
+                <CornerDownRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#4bb09a] transition-transform group-hover:translate-x-0.5" />
+                <span className="min-w-0">{q}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <span className="text-xs mt-1 px-2 text-zinc-500 flex items-center gap-2">
           {message.mode === "plan" && (
             <span className="rounded-full bg-amber-100 px-1.5 py-px text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { runLeadAgent, villagesFromRegistry, findingsFile, type LeadDeps, type LeadLimits, type Passage } from "./lead-agent";
+import { cleanOptions, runLeadAgent, villagesFromRegistry, findingsFile, type LeadDeps, type LeadLimits, type Passage } from "./lead-agent";
 import { splitByCommunity } from "../agents/aggregator";
 import type { CommunityLocation } from "../agents/location-resolver";
 
@@ -126,11 +126,14 @@ describe("lead agent", () => {
     });
 
     it("returns a clarifying question as a clarification", async () => {
-        const s = scripted([{ tool_calls: [{ name: "ask_clarifying_question", args: { question: "Which village do you mean?" } }] }]);
+        const s = scripted([
+            { tool_calls: [{ name: "ask_clarifying_question", args: { question: "Which village do you mean?", options: ["บ้านทดสอบ1 หมู่ 1", "บ้านทดสอบ2 หมู่ 2", "", "บ้านทดสอบ1 หมู่ 1"] } }] },
+        ]);
         const { d } = deps(s.model);
         const r = await runLeadAgent({ question: "that one?", locations, deps: d, limits });
         expect(r.clarification).toBe(true);
         expect(r.answer).toBe("Which village do you mean?");
+        expect(r.suggestions).toEqual(["บ้านทดสอบ1 หมู่ 1", "บ้านทดสอบ2 หมู่ 2"]);
     });
 
     it("in Plan mode asks the lead to gather evidence before answering", async () => {
@@ -166,6 +169,37 @@ describe("lead agent", () => {
         expect(prompts[0]).toContain("GRAPH FACT ONE");
         expect(r.graphFilepath).toBe("/tmp/x.md");
         expect(r.usage.graph).toBe(1);
+    });
+});
+
+describe("broad questions and follow-up suggestions", () => {
+    it("tells the lead to answer broad requests briefly and suggest focused follow-ups, not to ask", async () => {
+        const s = scripted([{ content: "Overview." }]);
+        const { d } = deps(s.model);
+        await runLeadAgent({ question: "summarize", locations, deps: d, limits });
+        const system = String(s.seen[0][0].content);
+        expect(system).toContain("Never answer with only a question");
+        expect(system).toContain("Do NOT send workers to every village for this");
+        expect(system).toContain("SMALL set of 2-4 named villages");
+    });
+
+    it("keeps suggestions without spending a round, including a suggestions-only reply", async () => {
+        const s = scripted([
+            { tool_calls: [{ name: "search_passages", args: { query: "main problems" } }, { name: "suggest_follow_ups", args: { suggestions: ["Q1", "Q2", "Q3", "Q4", "Q5"] } }] },
+            { tool_calls: [{ name: "suggest_follow_ups", args: { suggestions: ["Water in หมู่ 3 and 5?", "Debt in หมู่ 1 and 2?"] } }] },
+            { content: "Short overview.\n\nA focused question gives a deeper answer." },
+        ]);
+        const { d } = deps(s.model);
+        const r = await runLeadAgent({ question: "summarize", locations, deps: d, limits });
+        expect(r.answer).toContain("Short overview.");
+        expect(r.suggestions).toEqual(["Water in หมู่ 3 and 5?", "Debt in หมู่ 1 and 2?"]);
+        expect(r.usage.steps).toBe(1);
+        expect(r.usage.workerRounds).toBe(0);
+    });
+
+    it("cleans options: trims, drops empties and duplicates, keeps at most 4", () => {
+        expect(cleanOptions([" a ", "", "a", "b", "c", "d", "e"])).toEqual(["a", "b", "c", "d"]);
+        expect(cleanOptions("not a list")).toEqual([]);
     });
 });
 

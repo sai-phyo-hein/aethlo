@@ -622,6 +622,8 @@ export const handler = awslambda.streamifyResponse(
             const productionData = {
                 answer: finalState.finalAnswer,
                 synthesisQuality: finalState.synthesisQuality,
+                // Clickable follow-ups (or a clarifying question's options).
+                suggestions: finalState.suggestions || [],
                 metadata: {
                     isFollowupQuery: finalState.isFollowupQuery,
                     skippedRetrieval: finalState.skippedRetrieval,
@@ -723,6 +725,7 @@ export const handler = awslambda.streamifyResponse(
                 aiAnswer: finalState.finalAnswer || "",
                 mode,
                 ...(plan ? { planJson: JSON.stringify(plan) } : {}),
+                ...(finalState.suggestions?.length ? { suggestions: finalState.suggestions } : {}),
                 // Present only when aggregatorNode actually ran and its S3
                 // upload succeeded (see aggregator-store.ts) — absent on a
                 // skipped-retrieval follow-up turn (nothing new was

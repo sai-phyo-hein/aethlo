@@ -24,7 +24,7 @@ import { setMarkdownManager } from "../agents/tools/markdown-tools";
 import { uploadAggregatedFile, fetchAggregatedFile } from "../agents/tools/aggregator-store";
 import { getReasoningLLM } from "../utils/model-setup";
 import { StopRequestedError } from "./stop";
-import { leadAgentEnabled, leadLimits, leadTools, runLeadAgent } from "./lead-agent";
+import { cleanOptions, leadAgentEnabled, leadLimits, leadTools, runLeadAgent } from "./lead-agent";
 import { searchPassagesLive } from "./lead-deps";
 import { formatChatHistory, trimChatHistory } from "../agents/synthesizer";
 import {
@@ -171,6 +171,8 @@ interface ClassifyAndExpandResult {
     needsClarification?: boolean;
     /** The clarifying question to surface to the user when needsClarification is true. */
     clarificationQuestion?: string;
+    /** 2-4 clickable replies to the clarifying question. */
+    clarificationOptions?: string[];
     /**
      * "fast" = answer from evidence passages; "full" = graph pipeline;
      * "registry" = a question about the set of communities itself, answered
@@ -321,6 +323,7 @@ async function classifyAndExpandNode(
             is_followup?: boolean;
             needs_clarification?: boolean;
             clarification_question?: string;
+            clarification_options?: string[];
             route?: string;
             places?: string[];
         } | null = null;
@@ -336,6 +339,7 @@ async function classifyAndExpandNode(
         const expandedQuery = parsed?.expanded_query || "";
         const needsClarification = !!parsed?.needs_clarification;
         const clarificationQuestion = parsed?.clarification_question || "";
+        const clarificationOptions = cleanOptions(parsed?.clarification_options);
 
         // Only offer a reusable path if the model says this IS a
         // follow-up AND the most recent turn genuinely has one on
@@ -354,7 +358,7 @@ async function classifyAndExpandNode(
         const places = parsePlaces(parsed?.places);
         console.log(`[ClassifyAndExpand] followup=${isFollowupQuery} route=${route} places=${JSON.stringify(places)}`);
 
-        return { expandedQuery, isFollowupQuery, reusableAggregatedS3Path, needsClarification, clarificationQuestion, route, places };
+        return { expandedQuery, isFollowupQuery, reusableAggregatedS3Path, needsClarification, clarificationQuestion, clarificationOptions, route, places };
     } catch (error) {
         // Non-fatal — any failure here just means "treat as a new
         // question, run the full pipeline", never a thrown error that
@@ -1293,6 +1297,7 @@ export async function runMultiAgentWorkflow(params: {
         state = {
             ...state,
             finalAnswer: classifyResult.clarificationQuestion,
+            suggestions: classifyResult.clarificationOptions ?? [],
             synthesisQuality: "clarification",
             retrievalRoute: "clarify",
             currentStep: "complete",
@@ -1649,6 +1654,7 @@ async function runLeadPath(
         return {
             ...state,
             finalAnswer: result.answer,
+            suggestions: result.suggestions,
             synthesisQuality: "clarification",
             retrievalRoute: "clarify",
             currentStep: "complete",
@@ -1686,6 +1692,7 @@ async function runLeadPath(
     return {
         ...state,
         finalAnswer: result.answer,
+        suggestions: result.suggestions,
         synthesisQuality: result.findings ? "good" : "basic",
         retrievalRoute: "lead",
         aggregatedFilepath,
