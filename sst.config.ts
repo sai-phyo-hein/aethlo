@@ -71,10 +71,10 @@ export default $config({
         // workers (packages/kg-reasoning/workflows/lead-agent.ts).
         // "pipeline": the fixed fast/full/registry routing.
         AGENT_MODE: "lead",
-        LEAD_MODEL: "openai/gpt-6.1-terra",
+        LEAD_MODEL: "openai/gpt-6-luna",
         LEAD_WORKER_MODEL: "openai/gpt-6-luna",
         // Builds the action plan in Plan mode (packages/kg-reasoning/agents/planner.ts).
-        PLANNER_MODEL: "openai/gpt-6.1-terra",
+        PLANNER_MODEL: "openai/gpt-6-luna",
         OPENAI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
         EVIDENCE_EMBEDDING_MODEL: "openai/text-embedding-3-large",
         SOURCE_DOC_BUCKET: "cmu-ci-documents",
