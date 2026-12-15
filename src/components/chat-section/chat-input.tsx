@@ -1,17 +1,50 @@
-import { useState, KeyboardEvent } from "react";
+import { useState, useEffect, useRef, KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Send } from "lucide-react";
 import { LaserBorder } from "@/components/ui/laser-border";
 
+/**
+ * Text pushed into the input from outside (e.g. a starter card). `nonce`
+ * changes on every push so picking the same card twice still refills it;
+ * `select` is a substring to highlight so the user can type over it.
+ */
+export interface ChatInputPrefill {
+  text: string;
+  select?: string;
+  nonce: number;
+}
+
 interface ChatInputProps {
   onSend: (message: string) => void;
   disabled?: boolean;
+  prefill?: ChatInputPrefill | null;
 }
 
-export const ChatInput = ({ onSend, disabled = false }: ChatInputProps) => {
+export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps) => {
   const { t } = useTranslation();
   const [input, setInput] = useState("");
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Adopt a new prefill during render (React's "adjust state when a prop
+  // changes" pattern), then focus/select once it is on screen.
+  const [appliedNonce, setAppliedNonce] = useState<number | null>(null);
+  if (prefill && prefill.nonce !== appliedNonce) {
+    setAppliedNonce(prefill.nonce);
+    setInput(prefill.text);
+  }
+
+  useEffect(() => {
+    if (!prefill) return;
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const start = prefill.select ? prefill.text.indexOf(prefill.select) : -1;
+      if (start >= 0) el.setSelectionRange(start, start + prefill.select!.length);
+      else el.setSelectionRange(prefill.text.length, prefill.text.length);
+    });
+  }, [prefill]);
 
   const handleSend = () => {
     if (input.trim() && !disabled) {
@@ -43,6 +76,7 @@ export const ChatInput = ({ onSend, disabled = false }: ChatInputProps) => {
           }}
         >
           <textarea
+            ref={textareaRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}

@@ -1,7 +1,8 @@
-import { useRef, useEffect } from "react";
+import { useRef, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChatMessage } from "./chat-message";
-import { ChatInput } from "./chat-input";
+import { ChatInput, type ChatInputPrefill } from "./chat-input";
+import { StarterCards, type StarterPick } from "./starter-cards";
 import { useChatStore, type Message } from "@/store/useChatStore";
 import { callLambdaChatHandler } from "@/services/lambda-chat";
 import { EvidenceDialog } from "@/components/evidence-section";
@@ -28,6 +29,11 @@ export const ChatInterface = () => {
 
   const currentAssistantMessageId = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const [prefill, setPrefill] = useState<ChatInputPrefill | null>(null);
+
+  // A chat with no user message yet (first visit, or right after "New Chat")
+  // shows the starter cards instead of the lone greeting bubble.
+  const showStarters = !messages.some((m) => m.role === "user");
 
   // Keep the greeting in sync with the selected language. The store seeds the
   // greeting with empty content (it has no i18n); this fills/updates it. The
@@ -36,7 +42,7 @@ export const ChatInterface = () => {
     setMessages((prev) =>
       prev.map((m) => (m.id === "1" ? { ...m, content: t("chat.greeting") } : m))
     );
-  }, [i18n.language, t, setMessages]);
+  }, [i18n.language, t, setMessages, currentSessionId]);
 
   // Scroll to bottom when messages change
   useEffect(() => {
@@ -196,6 +202,14 @@ export const ChatInterface = () => {
     }
   };
 
+  const handleStarterPick = (pick: StarterPick) => {
+    if (pick.action === "send") {
+      handleSendMessage(pick.prompt);
+    } else {
+      setPrefill({ text: pick.prompt, select: pick.placeholder, nonce: Date.now() });
+    }
+  };
+
   return (
     <div className="flex flex-col h-full w-full">
       {/* Messages area - full width so the scrollbar hugs the section's right edge */}
@@ -204,17 +218,8 @@ export const ChatInterface = () => {
           <div className="flex items-center justify-center h-full">
             <p className="text-sm text-zinc-500 dark:text-zinc-400">{t("chat.processing")}</p>
           </div>
-        ) : messages.length === 0 ? (
-          <div className="flex items-center justify-center h-full">
-            <div className="text-center">
-              <h2 className="text-2xl font-semibold mb-2 text-zinc-900 dark:text-zinc-200">
-                {t("chat.greetingShort")}
-              </h2>
-              <p className="text-sm text-zinc-600 dark:text-zinc-400">
-                {t("chat.startConversation")}
-              </p>
-            </div>
-          </div>
+        ) : showStarters ? (
+          <StarterCards onPick={handleStarterPick} disabled={chatProcessing} />
         ) : (
           <div className="max-w-4xl mx-auto w-full px-4 py-6 space-y-6">
             {messages.map((message) => {
@@ -228,7 +233,7 @@ export const ChatInterface = () => {
       {/* Input area - pinned at bottom, outside the scroll container */}
       <div className="border-t px-4 py-4 border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
         <div className="max-w-4xl mx-auto">
-          <ChatInput onSend={handleSendMessage} disabled={chatProcessing} />
+          <ChatInput onSend={handleSendMessage} disabled={chatProcessing} prefill={prefill} />
         </div>
       </div>
 

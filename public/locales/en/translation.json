@@ -15,6 +15,55 @@
     "input": {
       "placeholder": "Type your message...",
       "hint": "Press Enter to send, Shift+Enter for new line"
+    },
+    "starter": {
+      "subtitle": "Pick a starting point, or type your own question below.",
+      "analysisTag": "Analysis",
+      "hint": "Cards with a place name fill the box so you can type the name first.",
+      "cards": {
+        "overview": {
+          "title": "Community overview",
+          "description": "Where each community is, its main issues and what sets it apart",
+          "prompt": "Give me an overview of all the communities in the data: where each one is (village, sub-district, district, province), its main issues, and what makes it different from the others."
+        },
+        "topProblems": {
+          "title": "Rank the biggest problems",
+          "description": "The most common and most serious issues across all villages",
+          "prompt": "What are the most common problems across all communities? Rank them by how widespread and how serious they are, and say which villages each one affects."
+        },
+        "compareDistricts": {
+          "title": "Compare districts",
+          "description": "How problems and resources differ from one district to another",
+          "prompt": "Compare the districts in the data: which face the most serious problems, how do their issues and resources differ, and what do they have in common?"
+        },
+        "rootCauses": {
+          "title": "Find root causes",
+          "description": "What lies behind the biggest problems and how they connect",
+          "prompt": "What are the root causes behind the biggest problems in these communities, and how are the problems connected to each other?"
+        },
+        "village": {
+          "title": "Analyze a village",
+          "description": "Problems, causes, resources and priorities for one village",
+          "prompt": "Analyze [village name]: its main problems and their causes, its local resources and groups, and what should be done first.",
+          "placeholder": "[village name]"
+        },
+        "area": {
+          "title": "Analyze a district or province",
+          "description": "A wider look across every village in an area",
+          "prompt": "Analyze the communities in [district or province]: the shared problems, the differences between villages, and the issues that need attention first.",
+          "placeholder": "[district or province]"
+        },
+        "strengths": {
+          "title": "Local strengths",
+          "description": "Resources, groups and knowledge communities already have",
+          "prompt": "What strengths, local resources, community groups and local knowledge do these communities have that could help them solve their problems?"
+        },
+        "water": {
+          "title": "Water and farming issues",
+          "description": "Which villages struggle with water, land or agriculture",
+          "prompt": "Which communities have problems with water, land or agriculture, and what are those problems?"
+        }
+      }
     }
   },
   "evidence": {
