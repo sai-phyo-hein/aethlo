@@ -13,8 +13,8 @@ const CONTENT_H = PAGE_H - 2 * MARGIN_Y;
 const SCALE = 2; // canvas pixels per CSS px: sharp text
 
 // Blocks a page may end after, and blocks a page must not cut through.
-const BREAK_AFTER = "p, li, tr, table, ul, ol, .tiles, .action, h1, .sub";
-const KEEP_WHOLE = ".action, .tiles, tr, li, p, h1, h2, h3";
+const BREAK_AFTER = "p, li, tr, table, ul, ol, .action, .keep";
+const KEEP_WHOLE = ".action, .keep, tr, li, p, h1, h2, h3";
 
 /** Where to cut the content into pages (y offsets in CSS px from the top). */
 export function pageCuts(
