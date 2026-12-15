@@ -620,5 +620,212 @@
       "low": "Low"
     },
     "disclaimer": "Costs and timelines are estimates from the available data. Check them with the community and local suppliers before committing a budget."
+  },
+  "manual": {
+    "open": "User manual",
+    "title": "User manual",
+    "close": "Close",
+    "contents": "Contents",
+    "chapter": "Chapter {{n}} of {{total}}",
+    "prev": "Previous",
+    "next": "Next",
+    "tips": "Good to know",
+    "adminOnly": "Admin",
+    "imageAlt": "{{title}}, screenshot {{n}}",
+    "sections": {
+      "signIn": {
+        "title": "Sign in",
+        "intro": "Aethlo has no passwords. You sign in with your work email and a one-time code that we email to you. Only people an admin has added can sign in.",
+        "steps": [
+          "Type your work email and press **Send code**.",
+          "Open the email from Aethlo and copy the sign-in code.",
+          "Type the code in **Sign-in code** and press **Sign in**.",
+          "No email? Check your spam folder. After the countdown, press **Send a new code**. Typed the wrong address? Press **Use a different email**."
+        ],
+        "captions": [
+          "Type your email to get a code.",
+          "Type the code from the email."
+        ],
+        "tips": [
+          "A code only works for a few minutes. If it has expired, send a new one.",
+          "If you see \"This email isn't registered for Aethlo\", ask your admin to add you.",
+          "The sun/moon button on the sign-in page switches between light and dark."
+        ]
+      },
+      "layout": {
+        "title": "The main screen",
+        "intro": "After you sign in you see three areas: the top bar, your list of chats on the left, and the chat in the middle.",
+        "steps": [
+          "**Top bar** (right side, from left to right): the **(i)** button opens this manual, then light/dark mode, language, **Settings** (admins only) and your account.",
+          "**Chats** (left): your past conversations, newest first, and the **New Chat** button. The arrow at the top folds the list away.",
+          "**Chat** (middle): your questions and Aethlo's answers.",
+          "**Message box** (bottom): type a question and press Enter. The mode button under the box picks **Ask**, **Plan** or **Edit plan**."
+        ],
+        "tips": [
+          "Press Enter to send. Press Shift+Enter to start a new line."
+        ]
+      },
+      "startChat": {
+        "title": "Start a chat",
+        "intro": "A new chat shows cards with ready-made questions about the villages in the data. Pick one, or type your own question in the box.",
+        "steps": [
+          "Press **New Chat** at the top of the chat list.",
+          "Click a card to ask that question straight away.",
+          "Cards about one village put the question in the box with **[village name]** selected. Type the village's name over it, then press Enter.",
+          "Press **Show other questions** for a new set of cards."
+        ],
+        "tips": [
+          "Ask in English or in Thai. Aethlo answers in the language you use."
+        ]
+      },
+      "ask": {
+        "title": "Ask questions",
+        "intro": "In **Ask** mode, the default, Aethlo searches the community data and answers step by step. You see what it is doing while it works.",
+        "steps": [
+          "Type a question and press Enter, or press the send button.",
+          "While Aethlo works, the **Thinking** panel lists its steps. Press **Show details** to see more, or **Hide details** to fold them.",
+          "The answer appears in a grey bubble. Broad questions get an overview first.",
+          "Under the answer, click a **suggested follow-up question** to ask it next.",
+          "Move the mouse over an answer to see its buttons: **Evidence**, **Copy** and **Download**."
+        ],
+        "tips": [
+          "Follow-up questions can say \"it\" or \"that village\": Aethlo remembers the conversation.",
+          "**Download** saves the answer as a Markdown (.md) file."
+        ],
+        "captions": [
+          "While Aethlo works, it lists its steps under **Thinking**.",
+          "The finished answer, its buttons and suggested follow-up questions."
+        ]
+      },
+      "evidence": {
+        "title": "See the evidence",
+        "intro": "Each answer is built from passages in the source documents. The Evidence window shows what Aethlo read to write it, so you can check the answer.",
+        "steps": [
+          "Move the mouse over an answer and press the **Evidence** button (the document with a question mark).",
+          "Read the passages and facts it used to write the answer.",
+          "Press **Close** or Escape to go back to the chat."
+        ],
+        "tips": [
+          "Some quick answers, such as a reply to \"thank you\", don't search the data, so they have no evidence."
+        ]
+      },
+      "stopRetry": {
+        "title": "Stop and retry",
+        "intro": "While an answer is running, the send button turns into a **Stop** button. Use it if you asked the wrong thing or it is taking too long.",
+        "steps": [
+          "Press **Stop** (the square button) while Aethlo is working.",
+          "The answer is marked **Stopped**. Whatever had already arrived stays on screen.",
+          "To run the same question again, press **Retry** under the stopped answer, or type \"retry\" (or \"ลองใหม่\")."
+        ],
+        "tips": [
+          "A stopped answer is not saved in your chat history."
+        ]
+      },
+      "planMode": {
+        "title": "Make a community plan",
+        "intro": "**Plan** mode turns a community problem into an action plan: actions in priority order, with steps, who leads, cost, time and risks. The plan appears in a panel on the right.",
+        "steps": [
+          "Under the message box, press the mode button (it says **Ask**) and choose **Plan**.",
+          "Read the note and press **Switch to Plan**. Plan mode uses more credit on every message.",
+          "Describe the problem and the community, for example \"Make a plan to reduce household debt in Ban Mae Kampong\".",
+          "Aethlo answers in the chat and drafts the plan in the **Community plan** panel. Each new message updates the plan and raises its version (v1, v2, …).",
+          "Drag the panel's left edge to make it wider or narrower. Double-click the edge to reset its size.",
+          "Close the panel with **X**. Press **View plan** above the message box to open it again."
+        ],
+        "captions": [
+          "Choose **Plan** in the mode menu.",
+          "Confirm the switch to Plan mode.",
+          "The plan appears beside the chat."
+        ],
+        "tips": [
+          "Costs and timelines are estimates from the available data. Check them with the community before you use them.",
+          "Switch back to **Ask** for ordinary questions: it is faster and cheaper."
+        ]
+      },
+      "editPlan": {
+        "title": "Change a plan",
+        "intro": "You can change a plan yourself, or tell the AI what to change.",
+        "steps": [
+          "**By hand:** press the pencil button **Edit the plan** at the top of the plan panel.",
+          "Change any field: title, summary, actions, steps, cost items, risks. Use the arrows to change the order of actions; action 1 is done first.",
+          "Press **Save** to keep your changes, or **Cancel** to throw them away.",
+          "**With AI:** press **Edit with AI in the chat** (the sparkles button), or choose **Edit plan** in the mode menu. Then type what should change, for example \"Move the savings group to the first action\"."
+        ],
+        "captions": [
+          "Editing a plan by hand.",
+          "Asking the AI to change the plan in **Edit plan** mode."
+        ],
+        "tips": [
+          "Edit plan mode only changes the plan you have. It doesn't search the data again, so it is quick.",
+          "**Edit plan** is only available once the chat has a plan."
+        ]
+      },
+      "exportPlan": {
+        "title": "Download or print a plan",
+        "intro": "Take the plan out of Aethlo to share it or bring it to a meeting.",
+        "steps": [
+          "Press the **Export** button (the download arrow) at the top of the plan panel.",
+          "Choose **Download PDF** for a coloured PDF, **Download as Markdown** for a text file you can edit, or **Print**."
+        ],
+        "tips": [
+          "If the PDF can't be made, use **Print** and choose \"Save as PDF\" in the print window."
+        ]
+      },
+      "chats": {
+        "title": "Your chats",
+        "intro": "Every conversation is saved, with its plan, so you can come back to it later. Only you can see your chats.",
+        "steps": [
+          "Click a chat in the list on the left to open it again.",
+          "Press **New Chat** to start a fresh conversation.",
+          "To delete a chat, right-click it and choose **Delete**.",
+          "Press the arrow at the top of the list to fold it away and give the chat more room."
+        ]
+      },
+      "settings": {
+        "title": "Language, theme and account",
+        "intro": "The buttons on the right of the top bar change how Aethlo looks and let you sign out.",
+        "steps": [
+          "**Moon / sun:** switch between light and dark mode.",
+          "**Globe:** choose **English** or **Thai** (ไทย). Menus, cards and this manual change language.",
+          "**Person:** shows the email you are signed in with. Press **Log out** to sign out."
+        ],
+        "tips": [
+          "Log out on shared computers. Your chats stay saved for next time."
+        ]
+      },
+      "phone": {
+        "title": "On a phone",
+        "intro": "Aethlo works on phones and tablets. The layout changes to fit a small screen.",
+        "steps": [
+          "The chat list is folded into a thin rail on the left. Tap it to open the list; tap outside to close it.",
+          "The message box stays above the keyboard while you type.",
+          "In Plan mode the plan opens as a sheet from the bottom. Drag its handle up to make it taller, or down to close it."
+        ],
+        "captions": [
+          "The chat on a phone.",
+          "A plan on a phone."
+        ]
+      },
+      "manageUsers": {
+        "title": "Manage users (admins)",
+        "intro": "Admins decide who can sign in. Open **Settings** (the gear in the top bar) and choose **Manage Users**.",
+        "steps": [
+          "**Add someone:** type their email, pick a role (**User** or **Admin**) and press **Add**.",
+          "AWS emails new people a verification link (from Amazon Web Services, \"Email Address Verification Request\"). Until they click it, their row shows **Waiting for email verification** and sign-in codes can't reach them. Press **Resend link** if they lost it.",
+          "**Change a role:** pick a new role on their row.",
+          "**Turn off access:** switch **Active** off. They are signed out everywhere and can't sign in until you switch it back on.",
+          "**Remove someone:** press the bin button and confirm.",
+          "Use the search box and the role and status filters to find people in a long list."
+        ],
+        "tips": [
+          "You can't change or remove your own account here.",
+          "Role changes take effect at the person's next sign-in, within an hour."
+        ],
+        "captions": [
+          "The Manage users window. Email addresses are hidden in this picture.",
+          "The verification email AWS sends to a new user. They click the link in it."
+        ]
+      }
+    }
   }
 }

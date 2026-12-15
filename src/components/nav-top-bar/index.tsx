@@ -5,6 +5,7 @@ import { LanguageSwitcher } from "./language-switcher";
 import { AdminSettings } from "./admin-settings";
 import { UserMenu } from "./user-menu";
 import { useAuthUser } from "@/contexts/AuthUserContext";
+import { UserManualButton } from "@/components/user-manual";
 
 export const NavTopBar = () => {
   const { theme, toggleTheme } = useTheme();
@@ -20,6 +21,8 @@ export const NavTopBar = () => {
       </div>
 
       <div className="flex items-center gap-2">
+        {/* The user manual, with screenshots. */}
+        <UserManualButton />
         <Button
           onClick={toggleTheme}
           size="icon"
