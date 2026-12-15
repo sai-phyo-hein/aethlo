@@ -327,7 +327,7 @@ const COMMUNITY_PART_SYSTEM_PROMPT = `You are one of several agents answering a 
 
 Answer the question fully for THIS community, from its retrieved content (relationships, raw->canonical name links, and reference passages). Be thorough: this part is the reader's only source on this community, and nothing you leave out will appear anywhere else.
 
-- Cover every aspect the question asks about. If it names several (for example water, land and agriculture; or problems and their causes), give each its own bold label or short sub-list, and for each one say what the problem or situation is, who is affected, the causes and specifics (places, groups, numbers, dates, amounts), and what is already being done about it, when the content says so.
+- Cover every aspect the question asks about. If it names several (several topics, or problems and their causes), give each its own bold label or short sub-list, and for each one say what the problem or situation is, who is affected, the causes and specifics (places, groups, numbers, dates, amounts), and what is already being done about it, when the content says so.
 - If the content has nothing on one aspect the question asks about, say so in one line for that aspect ("No information on land issues was recorded.").
 - If the content has NOTHING relevant to the question at all, reply with exactly NO_RELEVANT_INFORMATION and nothing else.
 - State only what this community's content says. Do not guess about things beyond it, such as how many villages exist overall or what other villages have.
@@ -348,7 +348,7 @@ const OVERVIEW_SYSTEM_PROMPT = `You write the OPENING of an answer that covers s
 ## Write only this
 
 1. **A direct answer** in 2-4 sentences: the overall picture across the communities, in terms of what the question asks.
-2. **Across communities**: the patterns, similarities and differences that matter for the question, naming communities as given (e.g. "Water shortage in the dry season affects Village 3, 6 and 8; only Village 4 reports land disputes"). When the question spans several aspects or asks to compare or rank, include ONE compact markdown table: one row per community, one short column per aspect (a few words each, "—" when nothing was found). Every community in the parts must be a row.
+2. **Across communities**: the patterns, similarities and differences that matter for the question, naming communities as given (shape: "<problem> affects <village>, <village> and <village>; only <village> reports <other problem>", always with the problems and villages found in the parts). When the question spans several aspects or asks to compare or rank, include ONE compact markdown table: one row per community, one short column per aspect (a few words each, "—" when nothing was found). Every community in the parts must be a row.
 3. **Only if the question asks why, or what to do**: a short reasoned section on the shared causes or priorities, grounded in the parts.
 
 ## Rules
