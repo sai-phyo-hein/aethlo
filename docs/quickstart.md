@@ -100,7 +100,7 @@ The deploy also makes a public-read bucket, `IntroVideos`, for the two intro vid
    for l in en th; do curl -sI -H "Range: bytes=0-1" "$BASE/intro/aethlo-intro-$l.mp4" | head -1; done
    ```
 
-4. Give the web app the base URL: add `VITE_INTRO_VIDEO_BASE_URL=<introVideoBaseUrl>` to `.env.local`, and to the Amplify Hosting environment variables for builds.
+4. Give the web app the base URL: `quickstart.sh` writes `VITE_INTRO_VIDEO_BASE_URL=<introVideoBaseUrl>` into `.env.local` for you (add it by hand if you deploy without the script). Add it to the Amplify Hosting environment variables for builds too. Until it is set, the sign-in page shows no video button.
 
 To replace a video later, upload it again with the same name. Browsers may keep the old one for up to a day (the cache setting above).
 

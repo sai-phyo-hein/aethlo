@@ -141,6 +141,13 @@ node -e '
   if (missing.length) { console.error("No URL found in the deploy output for: " + missing.join(", ")); process.exit(1); }
   console.log("Updated src/lambdaBackendUrls.ts");
 '
+# The intro-video bucket's public URL, for the sign-in page's video button.
+VIDEO_BASE=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' .sst-deploy.log | sed -n 's/^[[:space:]]*introVideoBaseUrl:[[:space:]]*\(https:[^[:space:]]*\).*/\1/p' | tail -1)
+if [ -n "$VIDEO_BASE" ]; then
+  grep -v '^VITE_INTRO_VIDEO_BASE_URL=' .env.local > .env.local.tmp || true
+  printf 'VITE_INTRO_VIDEO_BASE_URL=%s\n' "$VIDEO_BASE" >> .env.local.tmp
+  mv .env.local.tmp .env.local
+fi
 
 cat <<EOF
 
@@ -149,4 +156,6 @@ Done. Pool: $USER_POOL_ID   Client: $CLIENT_ID
 - If the app is built on Amplify Hosting, add these two environment variables there too:
     VITE_USER_POOL_ID=$USER_POOL_ID
     VITE_USER_POOL_CLIENT_ID=$CLIENT_ID
+    VITE_INTRO_VIDEO_BASE_URL=${VIDEO_BASE:-<introVideoBaseUrl from the deploy>}
+- Upload the intro videos: docs/quickstart.md, "Intro videos".
 EOF

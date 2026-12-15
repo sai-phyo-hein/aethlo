@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
+import { IntroVideoButton } from "./intro-video";
 import { ArrowLeft, Loader2, Moon, Sun } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useTheme } from "@/contexts/ThemeContext";
@@ -270,6 +271,7 @@ const AboutAethlo = ({ className = "" }: { className?: string }) => {
         {" · "}
         <strong className={prefix}>-lo</strong> {t("auth.about.lo")}
       </p>
+      <IntroVideoButton className="mt-4" />
     </div>
   );
 };

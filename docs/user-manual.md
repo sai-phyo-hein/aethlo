@@ -39,6 +39,7 @@ Aethlo has no passwords. You sign in with your work email and a one-time code th
 
 > **Good to know**
 >
+> - Press **Watch the intro video** under "What is Aethlo?" for a 2-minute introduction. It works before you sign in, in Thai or English.
 > - A code only works for a few minutes. If it has expired, send a new one.
 > - If you see "This email isn't registered for Aethlo", ask your admin to add you.
 > - If your account is new, first click the link in the verification email from Amazon Web Services. Codes can't reach you until you do.
