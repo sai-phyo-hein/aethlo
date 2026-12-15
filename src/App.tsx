@@ -24,7 +24,11 @@ function App() {
   }
 
   const sidebar = (
-    <SessionBar isCollapsed={sidebarCollapsed} onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)} />
+    <SessionBar
+      isCollapsed={sidebarCollapsed}
+      onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
+      compact={isMobile}
+    />
   );
 
   return (
@@ -33,7 +37,7 @@ function App() {
       <div className="app-layout relative">
         {isMobile ? (
           // The folded rail keeps its place; opened, the list overlays the chat.
-          <div className="relative h-full w-16 shrink-0">
+          <div className="relative h-full w-10 shrink-0">
             <div className={`absolute inset-y-0 left-0 z-40 ${sidebarCollapsed ? "" : "shadow-2xl"}`}>{sidebar}</div>
           </div>
         ) : (

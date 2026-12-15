@@ -10,9 +10,11 @@ import { useChatStore } from "@/store/useChatStore";
 interface SessionBarProps {
   isCollapsed: boolean;
   onToggleCollapse: () => void;
+  /** Phones: a thinner folded rail (the open list keeps its width). */
+  compact?: boolean;
 }
 
-export const SessionBar = ({ isCollapsed, onToggleCollapse }: SessionBarProps) => {
+export const SessionBar = ({ isCollapsed, onToggleCollapse, compact = false }: SessionBarProps) => {
   const { t } = useTranslation();
   const sessions = useChatStore((s) => s.sessions);
   const currentSessionId = useChatStore((s) => s.currentSessionId);
@@ -29,11 +31,11 @@ export const SessionBar = ({ isCollapsed, onToggleCollapse }: SessionBarProps) =
   return (
     <aside
       className={`flex flex-col h-full transition-all duration-300 ease-in-out overflow-hidden bg-zinc-50 border-r border-zinc-200 dark:bg-zinc-900 dark:border-zinc-800 ${
-        isCollapsed ? "w-16" : "w-64"
+        isCollapsed ? (compact ? "w-10" : "w-16") : "w-64"
       }`}
     >
       {/* Header with toggle button */}
-      <div className="flex flex-row items-center justify-between p-3 flex-shrink-0 border-zinc-200 dark:border-zinc-800">
+      <div className={`flex flex-row items-center flex-shrink-0 ${compact && isCollapsed ? "justify-center px-1 py-3" : "justify-between p-3"} border-zinc-200 dark:border-zinc-800`}>
         {!isCollapsed && (
           <h3 className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
             <span className="whitespace-nowrap">{t("sidebar.chats")}</span>
