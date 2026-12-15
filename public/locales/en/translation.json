@@ -449,6 +449,19 @@
     "add": "Add",
     "adding": "Adding",
     "added": "{{email}} can now sign in.",
+    "addedPending": "{{email}} is on the list. AWS has emailed them a verification link; they can sign in once they click it.",
+    "addedNoLink": "{{email}} is on the list, but the verification email could not be sent. Use “Send link” on their row.",
+    "ses": {
+      "verified": "Email verified",
+      "verifiedHint": "Sign-in codes can be delivered to this address.",
+      "pending": "Waiting for email verification",
+      "pendingHint": "Sign-in codes can only be delivered after they click the verification link AWS emailed them.",
+      "failed": "Verification failed",
+      "missing": "Email not verified",
+      "resend": "Resend link",
+      "send": "Send link",
+      "resent": "Link sent"
+    },
     "loading": "Loading users",
     "search": "Search email",
     "empty": "No users yet. Add the first email above.",
@@ -482,6 +495,7 @@
     "activeFor": "Sign-in enabled for {{email}}",
     "footnote": "Disabling stops new sign-ins and signs the person out on every device; a session already open ends within an hour. Role changes apply at their next sign-in, also within an hour.",
     "errors": {
+      "SesFailed": "The verification email could not be sent. Please try again.",
       "InvalidEmail": "Enter a valid email address.",
       "UserExists": "This email is already on the list.",
       "Forbidden": "Only admins can manage users.",

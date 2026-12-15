@@ -11,6 +11,12 @@ export interface ManagedUser {
   enabled: boolean;
   createdAt: string;
   isAdmin: boolean;
+  /**
+   * Whether SES will deliver their sign-in code (SES sandbox): "verified",
+   * "pending" (link sent, not clicked yet), "failed", "missing" (no identity),
+   * "not_needed" (SES has production access). Absent when SES couldn't be read.
+   */
+  emailVerification?: "verified" | "pending" | "failed" | "missing" | "not_needed";
 }
 
 /** Error codes the UserAdmin function returns; each has an admin.errors.* text. */
@@ -21,6 +27,7 @@ export type UserAdminErrorCode =
   | "UserNotFound"
   | "Forbidden"
   | "Unauthorized"
+  | "SesFailed"
   | "Unknown";
 
 export class UserAdminError extends Error {
@@ -36,6 +43,7 @@ const KNOWN: UserAdminErrorCode[] = [
   "UserNotFound",
   "Forbidden",
   "Unauthorized",
+  "SesFailed",
 ];
 
 async function call<T>(payload: Record<string, unknown>): Promise<T> {
@@ -70,6 +78,10 @@ export const removeUser = async (username: string): Promise<void> => {
   await call({ action: "remove", username });
 };
 
+/** Send the SES verification link again (SES sandbox). */
+export const resendVerification = async (username: string): Promise<ManagedUser> =>
+  (await call<{ user: ManagedUser }>({ action: "resendVerification", username })).user;
+
 /** Pluggable for previews/tests: the dialog talks to this, not to fetch. */
 export interface UserAdminApi {
   listUsers: typeof listUsers;
@@ -77,6 +89,7 @@ export interface UserAdminApi {
   setRole: typeof setRole;
   setEnabled: typeof setEnabled;
   removeUser: typeof removeUser;
+  resendVerification: typeof resendVerification;
 }
 
-export const userAdminApi: UserAdminApi = { listUsers, addUser, setRole, setEnabled, removeUser };
+export const userAdminApi: UserAdminApi = { listUsers, addUser, setRole, setEnabled, removeUser, resendVerification };

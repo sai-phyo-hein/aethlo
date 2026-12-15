@@ -40,7 +40,7 @@ If the app builds on Amplify Hosting, add `VITE_USER_POOL_ID` and `VITE_USER_POO
 
 ## The dirty part
 
-- **SES stays in its sandbox.** Codes only reach verified addresses. Before someone you add in Manage Users can sign in, verify their email too: `aws sesv2 create-email-identity --email-identity them@cmu.ac.th --region ap-southeast-1`. They click the link AWS sends. To drop this step, request SES production access (manual.md, section 1b).
+- **SES stays in its sandbox.** Codes only reach verified addresses. Adding someone in Manage Users sends them an SES verification link; they can sign in once they click it. To drop this step, request SES production access (manual.md, section 1b).
 - No deletion protection, default token lifetimes, no custom password policy (no one uses passwords anyway).
 - Old chats from before sign-in are hidden. Manual section 11c shows how to give them to one user, if you care.
 
@@ -57,7 +57,8 @@ aws cognito-idp delete-user-pool --user-pool-id "$USER_POOL_ID" --region ap-sout
 ```
 
 
-## Add to SES list (only for cognito free version) before email-identity request an admin to whitelist the email
+## Add to SES list (only while SES is in its sandbox)
+Manage Users does this for you: adding a user creates their SES email identity, so AWS emails them a verification link, and their row shows "Waiting for email verification" until they click it (with a "Resend link" button). Removing a user removes their identity (never the sender's). By hand, if you ever need it:
 ```bash
 aws sesv2 create-email-identity --email-identity them@example.com --region ap-southeast-1 --profile default-aethlo
 ```

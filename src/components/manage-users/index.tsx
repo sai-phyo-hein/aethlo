@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, Loader2, RotateCw, Search, Trash2, UserPlus, Users, X } from "lucide-react";
+import { BadgeCheck, ChevronDown, Loader2, MailWarning, RotateCw, Search, Send, Trash2, UserPlus, Users, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAuthUser } from "@/contexts/AuthUserContext";
 import {
@@ -97,6 +97,60 @@ const Switch = ({
  * Opened from the admin Settings menu in the top bar. `api` is swappable for
  * previews and tests.
  */
+/** SES sandbox: whether this person's sign-in code can be delivered yet. */
+const EmailStatus = ({
+  user,
+  resent,
+  busy,
+  onResend,
+}: {
+  user: ManagedUser;
+  resent: boolean;
+  busy: boolean;
+  onResend: () => void;
+}) => {
+  const { t } = useTranslation();
+  const v = user.emailVerification;
+  if (!v || v === "not_needed") return null;
+  if (v === "verified") {
+    return (
+      <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400" title={t("admin.ses.verifiedHint")}>
+        <BadgeCheck className="h-3.5 w-3.5" />
+        {t("admin.ses.verified")}
+      </span>
+    );
+  }
+  const label = v === "pending" ? t("admin.ses.pending") : v === "failed" ? t("admin.ses.failed") : t("admin.ses.missing");
+  const tone =
+    v === "pending"
+      ? "bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30"
+      : "bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30";
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span
+        className={`inline-flex items-center gap-1 rounded-full px-1.5 py-px text-[11px] font-medium ring-1 ring-inset ${tone}`}
+        title={t("admin.ses.pendingHint")}
+      >
+        <MailWarning className="h-3 w-3" />
+        {label}
+      </span>
+      {resent ? (
+        <span className="text-[11px] text-zinc-500 dark:text-zinc-400">{t("admin.ses.resent")}</span>
+      ) : (
+        <button
+          type="button"
+          onClick={onResend}
+          disabled={busy}
+          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#3d9684] hover:underline disabled:opacity-50 dark:text-[#6fd1bb]"
+        >
+          <Send className="h-3 w-3" />
+          {v === "missing" ? t("admin.ses.send") : t("admin.ses.resend")}
+        </button>
+      )}
+    </span>
+  );
+};
+
 export const ManageUsersDialog = ({
   onClose,
   api = userAdminApi,
@@ -115,7 +169,8 @@ export const ManageUsersDialog = ({
   const [role, setRole] = useState<Role>("user");
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<UserAdminErrorCode | null>(null);
-  const [justAdded, setJustAdded] = useState<string | null>(null);
+  const [justAdded, setJustAdded] = useState<ManagedUser | null>(null);
+  const [resent, setResent] = useState<string | null>(null); // username whose link was just resent
 
   // list filters
   const [query, setQuery] = useState("");
@@ -171,7 +226,7 @@ export const ManageUsersDialog = ({
       setUsers((prev) => [...(prev ?? []), user].sort(byEmail));
       setEmail("");
       setRole("user");
-      setJustAdded(user.email);
+      setJustAdded(user);
     } catch (err) {
       setAddError(errorCode(err));
     } finally {
@@ -198,6 +253,12 @@ export const ManageUsersDialog = ({
 
   const changeEnabled = (u: ManagedUser, enabled: boolean) =>
     rowAction(u.username, async () => replace(await api.setEnabled(u.username, enabled)));
+
+  const resend = (u: ManagedUser) =>
+    rowAction(u.username, async () => {
+      replace(await api.resendVerification(u.username));
+      setResent(u.username);
+    });
 
   const remove = (u: ManagedUser) =>
     rowAction(u.username, async () => {
@@ -312,7 +373,13 @@ export const ManageUsersDialog = ({
           <div className="min-h-[1.25rem] mt-1.5 text-xs" aria-live="polite">
             {addError && <span className="text-red-500">{t(`admin.errors.${addError}`)}</span>}
             {justAdded && !addError && (
-              <span className="text-cyan-300 break-words">{t("admin.added", { email: justAdded })}</span>
+              <span className="text-cyan-300 break-words">
+                {justAdded.emailVerification === "pending"
+                  ? t("admin.addedPending", { email: justAdded.email })
+                  : justAdded.emailVerification === "missing"
+                    ? t("admin.addedNoLink", { email: justAdded.email })
+                    : t("admin.added", { email: justAdded.email })}
+              </span>
             )}
           </div>
         </form>
@@ -420,17 +487,27 @@ export const ManageUsersDialog = ({
                           <p className="text-xs text-red-600 dark:text-red-400">{t("admin.confirmRemove")}</p>
                         ) : err ? (
                           <p className="text-xs text-red-500">{t(`admin.errors.${err}`)}</p>
-                        ) : u.createdAt ? (
-                          <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                            {t("admin.addedOn", {
-                              date: new Date(u.createdAt).toLocaleDateString(undefined, {
-                                year: "numeric",
-                                month: "short",
-                                day: "numeric",
-                              }),
-                            })}
-                          </p>
-                        ) : null}
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-500 dark:text-zinc-400">
+                            {u.createdAt && (
+                              <span>
+                                {t("admin.addedOn", {
+                                  date: new Date(u.createdAt).toLocaleDateString(undefined, {
+                                    year: "numeric",
+                                    month: "short",
+                                    day: "numeric",
+                                  }),
+                                })}
+                              </span>
+                            )}
+                            <EmailStatus
+                              user={u}
+                              resent={resent === u.username}
+                              busy={saving}
+                              onResend={() => resend(u)}
+                            />
+                          </div>
+                        )}
                       </div>
                     </div>
 

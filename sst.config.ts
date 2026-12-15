@@ -163,8 +163,22 @@ export default $config({
             "cognito-idp:AdminEnableUser",
             "cognito-idp:AdminDisableUser",
             "cognito-idp:AdminUserGlobalSignOut",
+            // reads the pool's From address so its SES identity is never removed
+            "cognito-idp:DescribeUserPool",
           ],
           resources: [userPoolArn],
+        },
+        // SES sandbox: adding a user creates their SES email identity (SES
+        // emails them a verification link), removing one deletes it, and the
+        // list shows each user's verification status
+        // (packages/kg-reasoning/ses-identities.ts).
+        {
+          actions: ["ses:CreateEmailIdentity", "ses:DeleteEmailIdentity"],
+          resources: [`arn:aws:ses:${userPoolId.split("_")[0]}:*:identity/*`],
+        },
+        {
+          actions: ["ses:ListEmailIdentities", "ses:GetAccount"],
+          resources: ["*"],
         },
       ],
     });
