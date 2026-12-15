@@ -13,6 +13,7 @@
     "send": "Send",
     "stopped": "Stopped",
     "stoppedBody": "You stopped this answer.",
+    "retry": "Retry",
     "copy": "Copy",
     "download": "Download",
     "copied": "Copied",

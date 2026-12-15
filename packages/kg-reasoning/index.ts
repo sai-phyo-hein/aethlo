@@ -7,6 +7,7 @@ import { runMultiAgentWorkflow } from "./workflows/multi-agent-workflow";
 import { resetInvocationCache, getReasoningLLM } from "./utils/model-setup";
 import type { ChatTurn, PreviousTurnContext } from "./workflows/state";
 import { getCaller } from "./auth";
+import { isRetryPhrase } from "./workflows/retry";
 import { StopRequestedError, isSentinelChatTime, stopMarkerChatTime } from "./workflows/stop";
 import { generatePlan, editPlan, parseStoredPlan, planFromClient, type CommunityPlan } from "./agents/planner";
 
@@ -422,7 +423,7 @@ export const handler = awslambda.streamifyResponse(
         // The browser sends requestId (older callers request_id); it names the
         // stop marker when the user presses Stop.
         const requestId = body?.requestId || body?.request_id || undefined;
-        const userMessage = body?.message || "Hello";
+        let userMessage: string = body?.message || "Hello";
         // Ask (default) answers step by step. Plan runs the full pipeline
         // (never the fast path) and then the planner, which builds a costed,
         // priority-ordered action plan shown beside the chat.
@@ -474,6 +475,13 @@ export const handler = awslambda.streamifyResponse(
         if (classifyLookbackRows.some((r) => r.userId !== caller.userId)) {
             endWithError(responseStream, 403, "Forbidden");
             return;
+        }
+        // "retry" / "ลองใหม่" on its own: run the previous question again
+        // (newest stored turn first). Not in Edit mode, where it is an
+        // instruction about the plan.
+        if (mode !== "edit" && isRetryPhrase(userMessage) && classifyLookbackRows[0]?.userInput) {
+            console.log(`[Retry] "${userMessage}" -> re-running the previous question`);
+            userMessage = classifyLookbackRows[0].userInput;
         }
         const chatHistoryPromise = fetchChatContext(chatSessionId);
         const shouldStop = stopChecker(chatSessionId, requestId);

@@ -7,6 +7,7 @@ import { useChatStore, type Message } from "@/store/useChatStore";
 import { callLambdaChatHandler, stopChat } from "@/services/lambda-chat";
 import { EvidenceDialog } from "@/components/evidence-section";
 import { PlanReopenButton } from "./plan-reopen-button";
+import { isRetryPhrase, lastStoppedTurn } from "./retry";
 
 // Message/ThinkingStep now live in the store (it owns the message list). Re-
 // exported here so chat-message.tsx's `import { Message, ThinkingStep } from
@@ -54,9 +55,18 @@ export const ChatInterface = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  const handleSendMessage = async (content: string) => {
+  const handleSendMessage = async (typed: string) => {
     // Mode is read at send time: a turn keeps the mode it was sent in.
-    const mode = useChatStore.getState().chatMode;
+    let mode = useChatStore.getState().chatMode;
+    let content = typed;
+    // "retry" / "ลองใหม่" right after a stopped answer: the stopped turn was
+    // never stored, so send its question again (in its own mode) instead of
+    // the bare word.
+    const stopped = lastStoppedTurn(useChatStore.getState().messages);
+    if (stopped && isRetryPhrase(typed)) {
+      content = stopped.question;
+      mode = stopped.mode === "edit" && !useChatStore.getState().plan ? "ask" : stopped.mode;
+    }
     const sessionId = currentSessionId;
     // Plan chunks only apply if the user is still on the session they came from.
     const stillOnSession = () => useChatStore.getState().currentSessionId === sessionId;
@@ -295,7 +305,18 @@ export const ChatInterface = () => {
         ) : (
           <div className="max-w-4xl mx-auto w-full px-4 py-6 space-y-6">
             {messages.map((message) => {
-              return <ChatMessage key={message.id} message={message} />;
+              return (
+                <ChatMessage
+                  key={message.id}
+                  message={message}
+                  // Only the latest stopped answer offers Retry.
+                  onRetry={
+                    !chatProcessing && message.id === lastStoppedTurn(messages)?.answerId
+                      ? () => handleSendMessage("retry")
+                      : undefined
+                  }
+                />
+              );
             })}
             <div ref={messagesEndRef} />
           </div>

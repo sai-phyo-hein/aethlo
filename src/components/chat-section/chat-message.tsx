@@ -1,7 +1,7 @@
 import { Message, ThinkingStep } from "./index";
 import { MessageFloatingToolbar } from "./message-floating-toolbar";
 import { NODE_EMOJI, getCookingLabel, getCookingMessage, getCookingSummary } from "./cooking-thinking";
-import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, ClipboardList, CircleStop } from "lucide-react";
+import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, ClipboardList, CircleStop, RotateCcw } from "lucide-react";
 import { useChatStore } from "@/store/useChatStore";
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
@@ -11,6 +11,8 @@ import remarkBreaks from "remark-breaks";
 
 interface ChatMessageProps {
   message: Message;
+  /** Stopped answers: send the stopped question again. */
+  onRetry?: () => void;
 }
 
 const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
@@ -62,7 +64,7 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
   );
 };
 
-export const ChatMessage = ({ message }: ChatMessageProps) => {
+export const ChatMessage = ({ message, onRetry }: ChatMessageProps) => {
   const { t } = useTranslation();
   const isUser = message.role === "user";
   const [isHovered, setIsHovered] = useState(false);
@@ -178,6 +180,16 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
               <CircleStop className="h-2.5 w-2.5" />
               {t("chat.stopped")}
             </span>
+          )}
+          {message.stopped && onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="flex items-center gap-1 font-medium text-[#3d9684] hover:underline dark:text-[#6fd1bb]"
+            >
+              <RotateCcw className="h-3 w-3" />
+              {t("chat.retry")}
+            </button>
           )}
           {message.mode === "edit" && (
             <span className="rounded-full bg-violet-100 px-1.5 py-px text-[10px] font-medium text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">
