@@ -3,9 +3,11 @@ import {
   listChatSessions,
   loadChatSession,
   deleteChatSession,
+  savePlan,
   SessionMeta,
   ChatTurnRow,
 } from "@/services/lambda-chat";
+import { MOBILE_QUERY } from "@/hooks/useMediaQuery";
 import { isCommunityPlan, type ChatMode, type CommunityPlan } from "@/types/plan";
 
 export interface ThinkingStep {
@@ -31,6 +33,31 @@ export interface Message {
 
 /** Where the plan panel stands for the current session. */
 export type PlanStatus = "idle" | "drafting" | "error";
+/** Saving a plan edited by hand. */
+export type PlanSaveStatus = "idle" | "saving" | "saved" | "error";
+
+// Width of the plan panel beside the chat, kept between visits.
+const PLAN_WIDTH_KEY = "aethlo.planPanelWidth";
+export const PLAN_WIDTH_DEFAULT = 440;
+export const PLAN_WIDTH_MIN = 320;
+
+/**
+ * On a phone the plan is a sheet over the chat, so it never pops open by
+ * itself (it would hide the answer being typed out); a "Plan" button above
+ * the input opens it instead. Wider screens open it as before.
+ */
+function autoOpenPanel(): boolean {
+  return !(typeof window !== "undefined" && window.matchMedia?.(MOBILE_QUERY).matches);
+}
+
+function loadPlanWidth(): number {
+  try {
+    const n = Number(localStorage.getItem(PLAN_WIDTH_KEY));
+    return Number.isFinite(n) && n >= PLAN_WIDTH_MIN ? n : PLAN_WIDTH_DEFAULT;
+  } catch {
+    return PLAN_WIDTH_DEFAULT;
+  }
+}
 
 // Greeting has a fixed id ("1") so the language-sync effect in chat-section can
 // find and re-translate it. Content is filled there — the store has no i18n.
@@ -57,25 +84,29 @@ function turnsToMessages(turns: ChatTurnRow[]): Message[] {
       role: "user",
       content: turn.userInput || "",
       timestamp: new Date(turn.chatTime),
-      ...(turn.mode === "plan" ? { mode: "plan" as const } : {}),
+      ...modeOf(turn),
     });
     messages.push({
       id: turn.chatTime,
       role: "assistant",
       content: turn.aiAnswer || "(no response)",
       timestamp: new Date(turn.chatTime),
-      ...(turn.mode === "plan" ? { mode: "plan" as const } : {}),
+      ...modeOf(turn),
       ...(isCommunityPlan(turn.plan) ? { hasPlan: true } : {}),
     });
   });
   return messages;
 }
 
-/** The latest plan in a session's turns, if any. */
-function latestPlan(turns: ChatTurnRow[]): CommunityPlan | null {
+function modeOf(turn: ChatTurnRow): { mode?: ChatMode } {
+  return turn.mode === "plan" || turn.mode === "edit" ? { mode: turn.mode } : {};
+}
+
+/** The latest plan in a session's turns and the turn it is stored on. */
+function latestPlan(turns: ChatTurnRow[]): { plan: CommunityPlan; chatTime: string } | null {
   for (let i = turns.length - 1; i >= 0; i--) {
     const p = turns[i].plan;
-    if (isCommunityPlan(p)) return p;
+    if (isCommunityPlan(p)) return { plan: p, chatTime: turns[i].chatTime };
   }
   return null;
 }
@@ -85,7 +116,9 @@ function latestPlan(turns: ChatTurnRow[]): CommunityPlan | null {
 const freshPlanState = {
   chatMode: "ask" as ChatMode,
   plan: null as CommunityPlan | null,
+  planChatTime: null as string | null,
   planStatus: "idle" as PlanStatus,
+  planSaveStatus: "idle" as PlanSaveStatus,
   planOpen: false,
 };
 
@@ -120,11 +153,24 @@ interface ChatState {
   setChatMode: (mode: ChatMode) => void;
   /** Latest plan of the current session (each Plan turn revises it). */
   plan: CommunityPlan | null;
+  /** chatTime of the turn the current plan is stored on. */
+  planChatTime: string | null;
   planStatus: PlanStatus;
   planOpen: boolean;
-  setPlan: (plan: CommunityPlan | null) => void;
+  setPlan: (plan: CommunityPlan | null, chatTime?: string) => void;
   setPlanStatus: (status: PlanStatus) => void;
   setPlanOpen: (open: boolean) => void;
+  /** Show a plan edited by hand and store it on its turn. */
+  saveEditedPlan: (plan: CommunityPlan) => Promise<void>;
+  planSaveStatus: PlanSaveStatus;
+
+  /** Width of the plan panel beside the chat (px). */
+  planWidth: number;
+  setPlanWidth: (width: number) => void;
+
+  /** Bumped to move the keyboard focus to the chat input. */
+  chatFocusRequest: number;
+  requestChatFocus: () => void;
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -156,12 +202,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       const turns = await loadChatSession(id);
       if (get().currentSessionId !== id) return; // clicked away
-      const plan = latestPlan(turns);
+      const latest = latestPlan(turns);
       set({
         messages: turnsToMessages(turns),
         isLoadingSession: false,
-        plan,
-        planOpen: !!plan,
+        plan: latest?.plan ?? null,
+        planChatTime: latest?.chatTime ?? null,
+        planOpen: !!latest && autoOpenPanel(),
       });
     } catch (e) {
       console.error("[ChatStore] Failed to load session:", e);
@@ -217,11 +264,49 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   ...freshPlanState,
   setChatMode: (mode) =>
-    // Switching to Plan opens the panel so the user sees where the plan will
-    // appear; switching back to Ask leaves the panel as it is.
-    set(mode === "plan" ? { chatMode: mode, planOpen: true } : { chatMode: mode }),
-  setPlan: (plan) => set({ plan, planStatus: "idle", ...(plan ? { planOpen: true } : {}) }),
+    // Switching to Plan or Edit opens the panel so the user sees where the
+    // plan will appear; switching back to Ask leaves the panel as it is.
+    set(mode !== "ask" && autoOpenPanel() ? { chatMode: mode, planOpen: true } : { chatMode: mode }),
+  setPlan: (plan, chatTime) =>
+    set({
+      plan,
+      planStatus: "idle",
+      planSaveStatus: "idle",
+      ...(chatTime ? { planChatTime: chatTime } : {}),
+      ...(plan && autoOpenPanel() ? { planOpen: true } : {}),
+    }),
   setPlanStatus: (planStatus) =>
-    set(planStatus === "drafting" ? { planStatus, planOpen: true } : { planStatus }),
+    set(planStatus === "drafting" && autoOpenPanel() ? { planStatus, planOpen: true } : { planStatus }),
   setPlanOpen: (planOpen) => set({ planOpen }),
+
+  saveEditedPlan: async (plan) => {
+    const { currentSessionId: sid, planChatTime } = get();
+    set({ plan, planSaveStatus: "saving" });
+    if (!planChatTime) {
+      set({ planSaveStatus: "error" });
+      return;
+    }
+    try {
+      const saved = await savePlan(sid, planChatTime, plan);
+      if (get().currentSessionId !== sid || get().plan !== plan) return; // moved on
+      set({ planSaveStatus: "saved", ...(isCommunityPlan(saved) ? { plan: saved } : {}) });
+    } catch (e) {
+      console.error("[ChatStore] Failed to save the edited plan:", e);
+      if (get().currentSessionId === sid) set({ planSaveStatus: "error" });
+    }
+  },
+
+  planWidth: loadPlanWidth(),
+  setPlanWidth: (width) => {
+    const w = Math.round(Math.max(PLAN_WIDTH_MIN, width));
+    set({ planWidth: w });
+    try {
+      localStorage.setItem(PLAN_WIDTH_KEY, String(w));
+    } catch {
+      /* private mode: width just isn't remembered */
+    }
+  },
+
+  chatFocusRequest: 0,
+  requestChatFocus: () => set((s) => ({ chatFocusRequest: s.chatFocusRequest + 1 })),
 }));

@@ -6,6 +6,7 @@ import { StarterCards, type StarterPick } from "./starter-cards";
 import { useChatStore, type Message } from "@/store/useChatStore";
 import { callLambdaChatHandler } from "@/services/lambda-chat";
 import { EvidenceDialog } from "@/components/evidence-section";
+import { PlanReopenButton } from "./plan-reopen-button";
 
 // Message/ThinkingStep now live in the store (it owns the message list). Re-
 // exported here so chat-message.tsx's `import { Message, ThinkingStep } from
@@ -64,7 +65,7 @@ export const ChatInterface = () => {
       content,
       role: "user",
       timestamp: new Date(),
-      ...(mode === "plan" ? { mode } : {}),
+      ...(mode !== "ask" ? { mode } : {}),
     };
     setMessages((prev) => [...prev, newMessage]);
     setChatProcessing(true);
@@ -79,7 +80,7 @@ export const ChatInterface = () => {
       role: "assistant",
       timestamp: new Date(),
       thinkingSteps: [],
-      ...(mode === "plan" ? { mode } : {}),
+      ...(mode !== "ask" ? { mode } : {}),
     };
     setMessages((prev) => [...prev, assistantMessage]);
 
@@ -93,6 +94,8 @@ export const ChatInterface = () => {
           requestId: assistantMessageId,
           chatSessionId: currentSessionId,
           mode,
+          // Plan and Edit revise the plan on screen, hand edits included.
+          ...(mode !== "ask" && useChatStore.getState().plan ? { plan: useChatStore.getState().plan } : {}),
         },
         (chunk) => {
           // Plan-mode chunks (after the response chunk) drive the plan panel.
@@ -101,7 +104,7 @@ export const ChatInterface = () => {
             if (chunk.type === "plan_start") setPlanStatus("drafting");
             else if (chunk.type === "plan_error") setPlanStatus("error");
             else {
-              setPlan(chunk.plan);
+              setPlan(chunk.plan, chunk.chatTime);
               // The response chunk already renamed the message to chatTime.
               setMessages((prev) =>
                 prev.map((m) => (m.id === chunk.chatTime ? { ...m, hasPlan: true } : m))
@@ -258,8 +261,9 @@ export const ChatInterface = () => {
       </div>
 
       {/* Input area - pinned at bottom, outside the scroll container */}
-      <div className="border-t px-4 py-4 border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+      <div className="border-t px-3 py-3 sm:px-4 sm:py-4 border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
         <div className="max-w-4xl mx-auto">
+          <PlanReopenButton />
           <ChatInput onSend={handleSendMessage} disabled={chatProcessing} prefill={prefill} />
         </div>
       </div>

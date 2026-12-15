@@ -39,7 +39,12 @@ export interface ChatRequest {
    * planner step that streams back a CommunityPlan (plan_start, then plan or
    * plan_error chunks after the response chunk).
    */
-  mode?: "ask" | "plan";
+  mode?: "ask" | "plan" | "edit";
+  /**
+   * Plan and Edit modes: the plan on screen (maybe edited by hand), which the
+   * backend revises. Without it the backend uses the latest stored plan.
+   */
+  plan?: unknown;
 }
 
 export interface ChatResponse {
@@ -60,7 +65,7 @@ export interface ChatTurnRow {
   chatTime: string;
   userInput: string;
   aiAnswer: string;
-  /** "ask" | "plan"; absent on turns from before chat modes existed. */
+  /** "ask" | "plan" | "edit"; absent on turns from before chat modes existed. */
   mode?: string;
   /** The plan built on a Plan-mode turn (a CommunityPlan). */
   plan?: unknown;
@@ -112,6 +117,26 @@ export const deleteChatSession = async (
     body: JSON.stringify({ action: "delete", chatSessionId }),
   });
   if (!res.ok) throw new Error(`deleteChatSession failed: ${res.status}`);
+};
+
+/**
+ * Store a plan the user edited by hand on the turn that holds the session's
+ * current plan (chatTime), so it comes back when the session is reopened.
+ * Returns the plan as the backend normalized it.
+ */
+export const savePlan = async (
+  chatSessionId: string,
+  chatTime: string,
+  plan: unknown
+): Promise<unknown> => {
+  const res = await fetch(LAMBDA_URLS.chatHistory, {
+    method: "POST",
+    headers: await authHeaders(),
+    body: JSON.stringify({ action: "savePlan", chatSessionId, chatTime, plan }),
+  });
+  if (!res.ok) throw new Error(`savePlan failed: ${res.status}`);
+  const data = await res.json();
+  return data?.plan;
 };
 
 /**

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { MessageCircle, ClipboardList, AlertTriangle, ChevronDown, Check } from "lucide-react";
+import { MessageCircle, ClipboardList, AlertTriangle, ChevronDown, Check, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useChatStore } from "@/store/useChatStore";
 import type { ChatMode } from "@/types/plan";
@@ -8,7 +8,14 @@ import type { ChatMode } from "@/types/plan";
 const MODES: { mode: ChatMode; Icon: typeof MessageCircle }[] = [
   { mode: "ask", Icon: MessageCircle },
   { mode: "plan", Icon: ClipboardList },
+  { mode: "edit", Icon: Sparkles },
 ];
+
+const ICON_CLASS: Record<ChatMode, string> = {
+  ask: "text-zinc-500",
+  plan: "text-amber-500",
+  edit: "text-violet-500",
+};
 
 /**
  * Ask / Plan picker: a small chip inside the chat input that opens a menu.
@@ -16,11 +23,14 @@ const MODES: { mode: ChatMode; Icon: typeof MessageCircle }[] = [
  * Ask (default) is the normal step-by-step chat. Plan keeps that chat but
  * runs the full pipeline plus a planner on every turn, which costs much more,
  * so choosing Plan asks for confirmation first. Going back to Ask needs none.
+ * Edit plan (only once there is a plan) changes the plan from a chat
+ * instruction with one quick model call, so it needs no confirmation either.
  */
 export const ModeToggle = ({ disabled = false }: { disabled?: boolean }) => {
   const { t } = useTranslation();
   const chatMode = useChatStore((s) => s.chatMode);
   const setChatMode = useChatStore((s) => s.setChatMode);
+  const hasPlan = useChatStore((s) => !!s.plan);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -29,7 +39,7 @@ export const ModeToggle = ({ disabled = false }: { disabled?: boolean }) => {
     setMenuOpen(false);
     if (mode === chatMode) return;
     if (mode === "plan") setConfirming(true);
-    else setChatMode("ask");
+    else setChatMode(mode);
   };
 
   // Close the menu on an outside click; Esc closes the menu or the dialog.
@@ -53,6 +63,7 @@ export const ModeToggle = ({ disabled = false }: { disabled?: boolean }) => {
 
   const current = MODES.find((m) => m.mode === chatMode) ?? MODES[0];
   const isPlan = chatMode === "plan";
+  const isEdit = chatMode === "edit";
 
   return (
     <>
@@ -63,12 +74,14 @@ export const ModeToggle = ({ disabled = false }: { disabled?: boolean }) => {
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           aria-label={`${t("mode.label")}: ${t(`mode.${chatMode}`)}`}
-          title={isPlan ? t("mode.planActive") : t("mode.askHint")}
+          title={isPlan ? t("mode.planActive") : isEdit ? t("mode.editHint") : t("mode.askHint")}
           onClick={() => setMenuOpen((o) => !o)}
           className={`flex h-7 items-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
             isPlan
               ? "text-amber-600 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-amber-500/10"
-              : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700/60 dark:hover:text-zinc-100"
+              : isEdit
+                ? "text-violet-600 hover:bg-violet-50 dark:text-violet-400 dark:hover:bg-violet-500/10"
+                : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700/60 dark:hover:text-zinc-100"
           }`}
         >
           <current.Icon className="h-3.5 w-3.5" />
@@ -88,14 +101,16 @@ export const ModeToggle = ({ disabled = false }: { disabled?: boolean }) => {
                 type="button"
                 role="menuitemradio"
                 aria-checked={chatMode === mode}
+                // Edit plan needs a plan to edit.
+                disabled={mode === "edit" && !hasPlan}
                 onClick={() => choose(mode)}
-                className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-700/60"
+                className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent dark:hover:bg-zinc-700/60"
               >
-                <Icon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${mode === "plan" ? "text-amber-500" : "text-zinc-500"}`} />
+                <Icon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${ICON_CLASS[mode]}`} />
                 <span className="min-w-0 flex-1">
                   <span className="block text-xs font-medium text-zinc-900 dark:text-zinc-100">{t(`mode.${mode}`)}</span>
                   <span className="block text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
-                    {t(mode === "plan" ? "mode.planHint" : "mode.askHint")}
+                    {t(mode === "edit" && !hasPlan ? "mode.editNeedsPlan" : `mode.${mode}Hint`)}
                   </span>
                 </span>
                 {chatMode === mode && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" />}

@@ -48,6 +48,12 @@ export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps)
     });
   }, [prefill]);
   const chatMode = useChatStore((s) => s.chatMode);
+  const chatFocusRequest = useChatStore((s) => s.chatFocusRequest);
+
+  // "Edit with AI" in the plan panel asks for the keyboard focus here.
+  useEffect(() => {
+    if (chatFocusRequest) textareaRef.current?.focus();
+  }, [chatFocusRequest]);
 
   const handleSend = () => {
     if (input.trim() && !disabled) {
@@ -83,7 +89,13 @@ export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps)
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={chatMode === "plan" ? t("mode.placeholder") : t("chat.input.placeholder")}
+            placeholder={
+              chatMode === "plan"
+                ? t("mode.placeholder")
+                : chatMode === "edit"
+                  ? t("mode.editPlaceholder")
+                  : t("chat.input.placeholder")
+            }
             rows={1}
             disabled={disabled}
             className="w-full resize-none px-4 pt-3 pb-1 bg-transparent focus:outline-none text-sm text-zinc-900 placeholder-zinc-400 dark:text-white dark:placeholder-zinc-500 max-h-32 overflow-y-auto disabled:opacity-50 disabled:cursor-not-allowed"

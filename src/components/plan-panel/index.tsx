@@ -1,108 +1,260 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  ClipboardList,
-  X,
-  Download,
-  Printer,
-  Loader2,
-  ChevronDown,
-  ChevronUp,
-  Wallet,
-  CalendarClock,
-  ListOrdered,
   AlertTriangle,
+  Check,
+  ClipboardList,
+  Download,
+  FileDown,
+  FileText,
+  Loader2,
+  PencilLine,
+  Printer,
+  Sparkles,
+  X,
 } from "lucide-react";
-import { useChatStore } from "@/store/useChatStore";
-import type { CommunityPlan, PlanAction, PriorityLevel } from "@/types/plan";
-import {
-  downloadText,
-  formatCostRange,
-  formatMoney,
-  formatWeeks,
-  planFileName,
-  planToMarkdown,
-  planToPrintableHtml,
-  printHtml,
-} from "./plan-format";
-
-const LEVEL_CLASS: Record<PriorityLevel, string> = {
-  high: "bg-red-100 text-red-700 dark:bg-red-500/15 dark:text-red-300",
-  medium: "bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300",
-  low: "bg-sky-100 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300",
-};
-
-const BAR_CLASS: Record<PriorityLevel, string> = {
-  high: "bg-red-400 dark:bg-red-500/70",
-  medium: "bg-amber-400 dark:bg-amber-500/70",
-  low: "bg-sky-400 dark:bg-sky-500/70",
-};
+import { useChatStore, PLAN_WIDTH_DEFAULT, PLAN_WIDTH_MIN } from "@/store/useChatStore";
+import { useMediaQuery, MOBILE_QUERY, WIDE_QUERY } from "@/hooks/useMediaQuery";
+import type { CommunityPlan } from "@/types/plan";
+import { downloadText, planFileName, planToMarkdown, planToPrintableHtml, printHtml } from "./plan-format";
+import { downloadPlanPdf } from "./plan-pdf";
+import { finishDraft, toDraft, type PlanDraft } from "./plan-edit";
+import { PlanEditor } from "./plan-editor";
+import { PlanBody } from "./plan-view";
 
 const scrollbar =
   "[&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-300/60 dark:[&::-webkit-scrollbar-thumb]:bg-zinc-700/60";
 
+const headerBtn =
+  "rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100";
+
+// The chat keeps at least this much room beside the panel.
+const CHAT_MIN_WIDTH = 360;
+const KEY_STEP = 24;
+
+// Phone sheet: height in % of the screen; dragged below CLOSE it closes.
+const SHEET_DEFAULT = 88;
+const SHEET_MIN = 40;
+const SHEET_MAX = 96;
+const SHEET_CLOSE = 32;
+
+type Layout = "inline" | "drawer" | "sheet";
+
 /**
- * The plan panel on the right of the chat session (Plan mode's artifact).
- * Shows the session's latest plan, a "drafting" state while the planner
- * runs, and downloads (Markdown, and a printable page for Save as PDF).
- * Below lg it overlays the chat instead of squeezing it.
+ * The Community Plan panel (Plan mode's artifact).
+ *
+ * - Wide screens (lg+): beside the chat. Drag its left edge to resize; the
+ *   width is remembered. Double-click the edge to reset it.
+ * - Tablets (md–lg): a drawer over the chat from the right, also resizable.
+ * - Phones: a bottom sheet over the chat with a grab bar: drag it up or down
+ *   to resize, or down to close.
+ *
+ * The plan can be edited by hand (pencil: a form for every field, saved as a
+ * new version) or through the chat (sparkles: switches the chat to Edit plan
+ * mode). It downloads as PDF or Markdown, or prints.
  */
 export const PlanPanel = () => {
   const { t, i18n } = useTranslation();
   const plan = useChatStore((s) => s.plan);
   const planStatus = useChatStore((s) => s.planStatus);
+  const planSaveStatus = useChatStore((s) => s.planSaveStatus);
   const planOpen = useChatStore((s) => s.planOpen);
   const setPlanOpen = useChatStore((s) => s.setPlanOpen);
+  const planWidth = useChatStore((s) => s.planWidth);
+  const setPlanWidth = useChatStore((s) => s.setPlanWidth);
+  const saveEditedPlan = useChatStore((s) => s.saveEditedPlan);
+  const currentSessionId = useChatStore((s) => s.currentSessionId);
   const lang = i18n.language?.startsWith("th") ? "th" : "en";
+
+  const isMobile = useMediaQuery(MOBILE_QUERY);
+  const isWide = useMediaQuery(WIDE_QUERY);
+  const layout: Layout = isMobile ? "sheet" : isWide ? "inline" : "drawer";
+
+  const asideRef = useRef<HTMLElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const [sheetHeight, setSheetHeight] = useState(SHEET_DEFAULT);
+
+  // Hand editing: a draft of the plan, and the plan it started from.
+  const [draft, setDraft] = useState<PlanDraft | null>(null);
+  const [draftBase, setDraftBase] = useState<CommunityPlan | null>(null);
+  const [draftError, setDraftError] = useState(false);
+  const editing = !!draft;
+
+  // Another session drops an unsaved draft (adjusted during render).
+  const [draftSession, setDraftSession] = useState(currentSessionId);
+  if (draftSession !== currentSessionId) {
+    setDraftSession(currentSessionId);
+    setDraft(null);
+    setDraftBase(null);
+  }
+
+  // ---- width -------------------------------------------------------------
+  // Room the panel may take: the chat row (beside the chat) or the window.
+  const [room, setRoom] = useState(() => window.innerWidth);
+  useEffect(() => {
+    if (!planOpen) return;
+    const row = layout === "inline" ? asideRef.current?.parentElement : null;
+    const measure = () => setRoom(row ? row.clientWidth : window.innerWidth);
+    measure();
+    window.addEventListener("resize", measure);
+    const ro = row && typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    if (row) ro?.observe(row);
+    return () => {
+      window.removeEventListener("resize", measure);
+      ro?.disconnect();
+    };
+  }, [planOpen, layout]);
+  const maxWidth = Math.max(PLAN_WIDTH_MIN, layout === "inline" ? room - CHAT_MIN_WIDTH : room - 48);
+  const clampWidth = useCallback((w: number) => Math.min(maxWidth, Math.max(PLAN_WIDTH_MIN, w)), [maxWidth]);
+  const width = clampWidth(planWidth);
+
+  const onEdgePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const right = asideRef.current?.getBoundingClientRect().right ?? window.innerWidth;
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    setDragging(true);
+    const onMove = (ev: PointerEvent) => setPlanWidth(clampWidth(right - ev.clientX));
+    const onUp = () => {
+      setDragging(false);
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerup", onUp);
+      el.removeEventListener("pointercancel", onUp);
+    };
+    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointerup", onUp);
+    el.addEventListener("pointercancel", onUp);
+  };
+
+  const onEdgeKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowLeft") setPlanWidth(clampWidth(width + KEY_STEP));
+    else if (e.key === "ArrowRight") setPlanWidth(clampWidth(width - KEY_STEP));
+    else if (e.key === "Home") setPlanWidth(maxWidth);
+    else if (e.key === "End") setPlanWidth(PLAN_WIDTH_MIN);
+    else return;
+    e.preventDefault();
+  };
+
+  // ---- phone sheet -------------------------------------------------------
+  const onGrabPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    setDragging(true);
+    let h = sheetHeight;
+    const onMove = (ev: PointerEvent) => {
+      h = ((window.innerHeight - ev.clientY) / window.innerHeight) * 100;
+      setSheetHeight(Math.min(SHEET_MAX, Math.max(SHEET_CLOSE - 8, h)));
+    };
+    const onUp = () => {
+      setDragging(false);
+      if (h < SHEET_CLOSE) {
+        setPlanOpen(false);
+        setSheetHeight(SHEET_DEFAULT);
+      } else setSheetHeight(Math.min(SHEET_MAX, Math.max(SHEET_MIN, h)));
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerup", onUp);
+      el.removeEventListener("pointercancel", onUp);
+    };
+    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointerup", onUp);
+    el.addEventListener("pointercancel", onUp);
+  };
+
+  // Esc closes the overlay layouts (not while editing: that would lose work).
+  useEffect(() => {
+    if (!planOpen || layout === "inline" || editing) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setPlanOpen(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [planOpen, layout, editing, setPlanOpen]);
 
   if (!planOpen) return null;
 
-  return (
-    <aside
-      aria-label={t("plan.panelTitle")}
-      className="fixed inset-y-0 right-0 z-40 flex w-full flex-col border-l border-zinc-200 bg-white shadow-2xl sm:w-[440px] lg:static lg:z-auto lg:w-[420px] lg:shrink-0 lg:shadow-none xl:w-[480px] dark:border-zinc-800 dark:bg-zinc-900"
-    >
-      <header className="flex items-center gap-2 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
-        <ClipboardList className="h-4 w-4 text-amber-500" />
-        <h2 className="flex-1 truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-          {t("plan.panelTitle")}
-          {plan && (
-            <span className="ml-2 text-xs font-normal text-zinc-500">{t("plan.version", { n: plan.version })}</span>
-          )}
-        </h2>
-        {plan && (
-          <>
-            <button
-              type="button"
-              title={t("plan.downloadMd")}
-              aria-label={t("plan.downloadMd")}
-              onClick={() => downloadText(planToMarkdown(plan, t, lang), planFileName(plan, "md"), "text/markdown")}
-              className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-            >
-              <Download className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              title={t("plan.downloadPdf")}
-              aria-label={t("plan.downloadPdf")}
-              onClick={() => printHtml(planToPrintableHtml(plan, t, lang))}
-              className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-            >
-              <Printer className="h-4 w-4" />
-            </button>
-          </>
-        )}
-        <button
-          type="button"
-          aria-label={t("plan.close")}
-          onClick={() => setPlanOpen(false)}
-          className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </header>
+  // ---- actions -----------------------------------------------------------
+  const startEditing = () => {
+    if (!plan) return;
+    setDraft(toDraft(plan));
+    setDraftBase(plan);
+    setDraftError(false);
+  };
+  const cancelEditing = () => {
+    setDraft(null);
+    setDraftBase(null);
+  };
+  const saveEditing = () => {
+    if (!draft) return;
+    const edited = finishDraft(draft);
+    if (!edited) {
+      setDraftError(true);
+      return;
+    }
+    // Saved on top of whatever is current (a newer AI version included).
+    if (plan) edited.version = Math.max(edited.version, plan.version + 1);
+    void saveEditedPlan(edited);
+    setDraft(null);
+    setDraftBase(null);
+  };
+  const editWithAi = () => {
+    const s = useChatStore.getState();
+    s.setChatMode("edit");
+    // On a phone the sheet covers the input: get it out of the way.
+    if (layout !== "inline") setPlanOpen(false);
+    s.requestChatFocus();
+  };
 
-      {planStatus === "drafting" && (
+  const busy = planStatus === "drafting";
+  const newerArrived = editing && draftBase && plan && plan !== draftBase && plan !== null;
+
+  const header = (
+    <header className="flex items-center gap-1 border-b border-zinc-200 px-3 py-2.5 dark:border-zinc-800">
+      <ClipboardList className="ml-1 h-4 w-4 shrink-0 text-amber-500" />
+      <h2 className="ml-1 min-w-0 flex-1 truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+        {editing ? t("plan.edit.heading") : t("plan.panelTitle")}
+        {plan && !editing && <span className="ml-2 text-xs font-normal text-zinc-500">{t("plan.version", { n: plan.version })}</span>}
+        {planSaveStatus === "saving" && !editing && (
+          <Loader2 className="ml-2 inline h-3 w-3 animate-spin text-zinc-400" aria-label={t("plan.edit.saving")} />
+        )}
+      </h2>
+      {editing ? (
+        <>
+          <button type="button" onClick={cancelEditing} className="rounded-md px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800">
+            {t("plan.edit.cancel")}
+          </button>
+          <button
+            type="button"
+            onClick={saveEditing}
+            className="flex items-center gap-1 rounded-md bg-[#4bb09a] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#3d9684]"
+          >
+            <Check className="h-3.5 w-3.5" />
+            {t("plan.edit.save")}
+          </button>
+        </>
+      ) : (
+        <>
+          {plan && (
+            <>
+              <button type="button" title={t("plan.edit.manual")} aria-label={t("plan.edit.manual")} onClick={startEditing} disabled={busy} className={headerBtn}>
+                <PencilLine className="h-4 w-4" />
+              </button>
+              <button type="button" title={t("plan.edit.withAi")} aria-label={t("plan.edit.withAi")} onClick={editWithAi} disabled={busy} className={headerBtn}>
+                <Sparkles className="h-4 w-4" />
+              </button>
+              <ExportMenu plan={plan} lang={lang} />
+            </>
+          )}
+          <button type="button" aria-label={t("plan.close")} title={t("plan.close")} onClick={() => setPlanOpen(false)} className={headerBtn}>
+            <X className="h-4 w-4" />
+          </button>
+        </>
+      )}
+    </header>
+  );
+
+  const banners = (
+    <>
+      {busy && (
         <div className="flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
           {plan ? t("plan.revising") : t("plan.drafting")}
@@ -114,216 +266,208 @@ export const PlanPanel = () => {
           {t("plan.error")}
         </div>
       )}
+      {planSaveStatus === "error" && !editing && (
+        <div className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span className="flex-1">{t("plan.edit.saveError")}</span>
+          {plan && (
+            <button type="button" className="font-medium underline" onClick={() => void saveEditedPlan(plan)}>
+              {t("plan.edit.retry")}
+            </button>
+          )}
+        </div>
+      )}
+      {newerArrived && (
+        <div className="flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          {t("plan.edit.newerArrived", { n: plan!.version })}
+        </div>
+      )}
+      {editing && draftError && (
+        <div className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          {t("plan.edit.needsAction")}
+        </div>
+      )}
+    </>
+  );
 
-      <div className={`flex-1 overflow-y-auto px-4 py-4 ${scrollbar}`}>
-        {plan ? (
-          <PlanBody plan={plan} lang={lang} />
-        ) : (
-          <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-            <ClipboardList className="mb-3 h-10 w-10 text-zinc-300 dark:text-zinc-600" />
-            <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">{t("plan.emptyTitle")}</p>
-            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">{t("plan.emptyBody")}</p>
+  const body = (
+    <div className={`min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 ${scrollbar}`}>
+      {draft ? (
+        <PlanEditor draft={draft} onChange={(d) => { setDraft(d); setDraftError(false); }} />
+      ) : plan ? (
+        <PlanBody plan={plan} lang={lang} />
+      ) : (
+        <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+          <ClipboardList className="mb-3 h-10 w-10 text-zinc-300 dark:text-zinc-600" />
+          <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">{t("plan.emptyTitle")}</p>
+          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">{t("plan.emptyBody")}</p>
+        </div>
+      )}
+    </div>
+  );
+
+  if (layout === "sheet") {
+    return (
+      <>
+        <div className="fixed inset-0 z-40 bg-black/40" onClick={() => !editing && setPlanOpen(false)} aria-hidden="true" />
+        <aside
+          aria-label={t("plan.panelTitle")}
+          role="dialog"
+          aria-modal="true"
+          style={{ height: `${sheetHeight}dvh` }}
+          className={`fixed inset-x-0 bottom-0 z-50 flex flex-col rounded-t-2xl border-t border-zinc-200 bg-white pb-[env(safe-area-inset-bottom)] shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 ${
+            dragging ? "" : "transition-[height] duration-200"
+          }`}
+        >
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label={t("plan.resizeSheet")}
+            onPointerDown={onGrabPointerDown}
+            className="flex shrink-0 cursor-grab touch-none justify-center pb-1 pt-2.5 active:cursor-grabbing"
+          >
+            <span className="h-1.5 w-10 rounded-full bg-zinc-300 dark:bg-zinc-600" />
           </div>
-        )}
-      </div>
-    </aside>
-  );
-};
+          {header}
+          {banners}
+          {body}
+        </aside>
+      </>
+    );
+  }
 
-const PlanBody = ({ plan, lang }: { plan: CommunityPlan; lang: string }) => {
-  const { t } = useTranslation();
-  return (
-    <div className="space-y-5 text-sm text-zinc-800 dark:text-zinc-200">
-      <div>
-        <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">{plan.title}</h3>
-        {plan.community && <p className="mt-0.5 text-xs text-zinc-500">{plan.community}</p>}
-        {plan.summary && <p className="mt-2 leading-relaxed">{plan.summary}</p>}
-      </div>
-
-      <div className="grid grid-cols-3 gap-2">
-        <Tile icon={Wallet} label={t("plan.totalCost")} value={formatCostRange(plan.totalCost, plan.currency, lang)} />
-        <Tile icon={CalendarClock} label={t("plan.totalTime")} value={formatWeeks(plan.totalDurationWeeks, t)} />
-        <Tile icon={ListOrdered} label={t("plan.actionsCount")} value={String(plan.actions.length)} />
-      </div>
-
-      {(plan.problem || plan.goal) && (
-        <div className="space-y-2 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-800/60">
-          {plan.problem && (
-            <p>
-              <span className="font-medium">{t("plan.problem")}: </span>
-              {plan.problem}
-            </p>
-          )}
-          {plan.goal && (
-            <p>
-              <span className="font-medium">{t("plan.goal")}: </span>
-              {plan.goal}
-            </p>
-          )}
-        </div>
-      )}
-
-      <Timeline plan={plan} />
-
-      <section>
-        <SectionTitle>{t("plan.priorityOrder")}</SectionTitle>
-        <div className="space-y-2">
-          {plan.actions.map((a) => (
-            <ActionCard key={a.priority} action={a} currency={plan.currency} lang={lang} />
-          ))}
-        </div>
-      </section>
-
-      {plan.risks.length > 0 && (
-        <section>
-          <SectionTitle>{t("plan.risks")}</SectionTitle>
-          <ul className="space-y-1.5">
-            {plan.risks.map((r, i) => (
-              <li key={i}>
-                <span className="font-medium">{r.risk}</span>
-                {r.mitigation && <span className="text-zinc-600 dark:text-zinc-400"> — {r.mitigation}</span>}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-      <BulletSection title={t("plan.openQuestions")} items={plan.openQuestions} />
-      <BulletSection title={t("plan.assumptions")} items={plan.assumptions} />
-      <BulletSection title={t("plan.evidence")} items={plan.evidence} />
-      <p className="text-xs italic text-zinc-500">{t("plan.disclaimer")}</p>
+  const edge = (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={t("plan.resize")}
+      title={t("plan.resizeHint")}
+      aria-valuemin={PLAN_WIDTH_MIN}
+      aria-valuemax={Math.round(maxWidth)}
+      aria-valuenow={Math.round(width)}
+      tabIndex={0}
+      onPointerDown={onEdgePointerDown}
+      onDoubleClick={() => setPlanWidth(clampWidth(PLAN_WIDTH_DEFAULT))}
+      onKeyDown={onEdgeKey}
+      className="group absolute inset-y-0 -left-1.5 z-10 w-3 cursor-col-resize touch-none focus:outline-none"
+    >
+      <span
+        className={`absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 transition-colors ${
+          dragging ? "bg-[#4bb09a]" : "bg-transparent group-hover:bg-[#4bb09a]/70 group-focus-visible:bg-[#4bb09a]"
+        }`}
+      />
+      <span className="absolute left-1/2 top-1/2 h-8 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-zinc-300 opacity-0 transition-opacity group-hover:opacity-100 dark:bg-zinc-600" />
     </div>
   );
-};
 
-const SectionTitle = ({ children }: { children: ReactNode }) => (
-  <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">{children}</h4>
-);
-
-const BulletSection = ({ title, items }: { title: string; items: string[] }) =>
-  items.length ? (
-    <section>
-      <SectionTitle>{title}</SectionTitle>
-      <ul className="list-disc space-y-1 pl-5">
-        {items.map((x, i) => (
-          <li key={i}>{x}</li>
-        ))}
-      </ul>
-    </section>
-  ) : null;
-
-const Tile = ({ icon: Icon, label, value }: { icon: typeof Wallet; label: string; value: string }) => (
-  <div className="rounded-lg border border-zinc-200 p-2.5 dark:border-zinc-700">
-    <div className="flex items-center gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-      <Icon className="h-3 w-3" />
-      <span className="truncate">{label}</span>
-    </div>
-    <div className="mt-1 text-sm font-semibold leading-tight text-zinc-900 dark:text-zinc-100">{value}</div>
-  </div>
-);
-
-/** A small Gantt: one bar per action, from startWeek over its max duration. */
-const Timeline = ({ plan }: { plan: CommunityPlan }) => {
-  const { t } = useTranslation();
-  const total = Math.max(1, plan.totalDurationWeeks.max);
   return (
-    <section>
-      <SectionTitle>{t("plan.timeline")}</SectionTitle>
-      <div className="space-y-1.5">
-        {plan.actions.map((a) => {
-          const left = (a.startWeek / total) * 100;
-          const width = Math.max(2, (a.durationWeeks.max / total) * 100);
-          return (
-            <div key={a.priority} className="flex items-center gap-2" title={`${a.title} · ${formatWeeks(a.durationWeeks, t)}`}>
-              <span className="w-5 shrink-0 text-right text-xs tabular-nums text-zinc-500">{a.priority}</span>
-              <div className="relative h-3 flex-1 rounded bg-zinc-100 dark:bg-zinc-800">
-                <div
-                  className={`absolute inset-y-0 rounded ${BAR_CLASS[a.priorityLevel]}`}
-                  style={{ left: `${left}%`, width: `${Math.min(width, 100 - left)}%` }}
-                />
-              </div>
-            </div>
-          );
-        })}
-        <div className="flex justify-between pl-7 text-[10px] text-zinc-400">
-          <span>{t("plan.weekN", { n: 0 })}</span>
-          <span>{t("plan.weekN", { n: total })}</span>
-        </div>
-      </div>
-    </section>
+    <>
+      {layout === "drawer" && (
+        <div className="fixed inset-0 z-30 bg-black/20" onClick={() => !editing && setPlanOpen(false)} aria-hidden="true" />
+      )}
+      {/* No text selection or iframe hijack while dragging the edge. */}
+      {dragging && <div className="fixed inset-0 z-[60] cursor-col-resize" />}
+      <aside
+        ref={asideRef}
+        aria-label={t("plan.panelTitle")}
+        style={{ width }}
+        className={`flex flex-col border-l border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900 ${
+          layout === "inline" ? "relative shrink-0" : "fixed inset-y-0 right-0 z-40 shadow-2xl"
+        }`}
+      >
+        {edge}
+        {header}
+        {banners}
+        {body}
+      </aside>
+    </>
   );
 };
 
-const ActionCard = ({ action: a, currency, lang }: { action: PlanAction; currency: string; lang: string }) => {
+/** Download as PDF or Markdown, or print. */
+const ExportMenu = ({ plan, lang }: { plan: CommunityPlan; lang: string }) => {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(a.priority === 1);
+  const [open, setOpen] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfError, setPdfError] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent | TouchEvent) => ref.current && !ref.current.contains(e.target as Node) && setOpen(false);
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("touchstart", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("touchstart", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const pdf = async () => {
+    setOpen(false);
+    setPdfBusy(true);
+    setPdfError(false);
+    try {
+      await downloadPlanPdf(planToPrintableHtml(plan, t, lang), planFileName(plan, "pdf"));
+    } catch (e) {
+      console.error("[PlanPanel] PDF export failed:", e);
+      setPdfError(true);
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const item = "flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs text-zinc-800 hover:bg-zinc-100 dark:text-zinc-100 dark:hover:bg-zinc-700/60";
+
   return (
-    <div className="rounded-lg border border-zinc-200 dark:border-zinc-700">
+    <div ref={ref} className="relative">
       <button
         type="button"
-        onClick={() => setOpen(!open)}
+        title={pdfError ? t("plan.pdfError") : t("plan.export")}
+        aria-label={t("plan.export")}
+        aria-haspopup="menu"
         aria-expanded={open}
-        className="flex w-full items-start gap-3 p-3 text-left"
+        disabled={pdfBusy}
+        onClick={() => setOpen((o) => !o)}
+        className={`${headerBtn} ${pdfError ? "text-red-500 dark:text-red-400" : ""}`}
       >
-        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-zinc-900 text-xs font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
-          {a.priority}
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="flex flex-wrap items-center gap-1.5">
-            <span className="font-medium text-zinc-900 dark:text-zinc-100">{a.title}</span>
-            <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${LEVEL_CLASS[a.priorityLevel]}`}>
-              {t(`plan.level.${a.priorityLevel}`)}
-            </span>
-          </span>
-          <span className="mt-1 block text-xs text-zinc-500 dark:text-zinc-400">
-            {formatCostRange(a.cost, currency, lang)} · {formatWeeks(a.durationWeeks, t)} · {t("plan.weekN", { n: a.startWeek })}
-            {a.owner ? ` · ${a.owner}` : ""}
-          </span>
-        </span>
-        {open ? <ChevronUp className="mt-1 h-4 w-4 text-zinc-400" /> : <ChevronDown className="mt-1 h-4 w-4 text-zinc-400" />}
+        {pdfBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
       </button>
       {open && (
-        <div className="space-y-2.5 border-t border-zinc-200 px-3 py-3 text-[13px] dark:border-zinc-700">
-          {a.description && <p>{a.description}</p>}
-          {a.rationale && (
-            <p className="text-zinc-600 dark:text-zinc-400">
-              <span className="font-medium text-zinc-800 dark:text-zinc-200">{t("plan.why")}: </span>
-              {a.rationale}
-            </p>
-          )}
-          {a.dependsOn.length > 0 && (
-            <p className="text-xs text-zinc-500">
-              {t("plan.dependsOn")}: {a.dependsOn.map((d) => `#${d}`).join(", ")}
-            </p>
-          )}
-          {a.steps.length > 0 && (
-            <div>
-              <p className="mb-1 font-medium">{t("plan.steps")}</p>
-              <ol className="list-decimal space-y-0.5 pl-5">
-                {a.steps.map((s, i) => (
-                  <li key={i}>{s}</li>
-                ))}
-              </ol>
-            </div>
-          )}
-          {a.cost.breakdown.length > 0 && (
-            <div>
-              <p className="mb-1 font-medium">{t("plan.costBreakdown")}</p>
-              <ul className="space-y-0.5">
-                {a.cost.breakdown.map((b, i) => (
-                  <li key={i} className="flex justify-between gap-3">
-                    <span>{b.item}</span>
-                    <span className="tabular-nums text-zinc-600 dark:text-zinc-400">{formatMoney(b.amount, currency, lang)}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {a.successMeasure && (
-            <p>
-              <span className="font-medium">{t("plan.successMeasure")}: </span>
-              {a.successMeasure}
-            </p>
-          )}
+        <div role="menu" className="absolute right-0 top-full z-50 mt-1 w-52 rounded-lg border border-zinc-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-800">
+          <button type="button" role="menuitem" className={item} onClick={() => void pdf()}>
+            <FileDown className="h-4 w-4 text-red-500" />
+            {t("plan.downloadPdf")}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={item}
+            onClick={() => {
+              setOpen(false);
+              downloadText(planToMarkdown(plan, t, lang), planFileName(plan, "md"), "text/markdown");
+            }}
+          >
+            <FileText className="h-4 w-4 text-zinc-500" />
+            {t("plan.downloadMd")}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={item}
+            onClick={() => {
+              setOpen(false);
+              printHtml(planToPrintableHtml(plan, t, lang));
+            }}
+          >
+            <Printer className="h-4 w-4 text-zinc-500" />
+            {t("plan.print")}
+          </button>
         </div>
       )}
     </div>

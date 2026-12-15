@@ -7,7 +7,7 @@ import { runMultiAgentWorkflow } from "./workflows/multi-agent-workflow";
 import { resetInvocationCache, getReasoningLLM } from "./utils/model-setup";
 import type { ChatTurn, PreviousTurnContext } from "./workflows/state";
 import { getCaller } from "./auth";
-import { generatePlan, parseStoredPlan, type CommunityPlan } from "./agents/planner";
+import { generatePlan, editPlan, parseStoredPlan, planFromClient, type CommunityPlan } from "./agents/planner";
 
 
 interface CallerEvent {
@@ -306,6 +306,69 @@ function endWithError(stream: HttpResponseStream, statusCode: number, message: s
     out.end();
 }
 
+/**
+ * Edit mode: apply the user's chat instruction to the current plan (no
+ * retrieval, one LLM call), stream a short reply and the new plan, and store
+ * the turn like any other so the edit shows in the chat history and the plan
+ * comes back when the session is reopened.
+ */
+async function runPlanEdit(p: {
+    responseStream: HttpResponseStream;
+    requestId?: string;
+    chatSessionId: string;
+    chatTime: string;
+    userId: string;
+    userMessage: string;
+    plan: CommunityPlan | null;
+    chatHistoryPromise: Promise<ChatTurn[]>;
+    llmProvider: string;
+    llmModel: string;
+    pad: string;
+}): Promise<void> {
+    const { responseStream, requestId, chatTime, pad } = p;
+    const write = (o: Record<string, unknown>, padded = false) =>
+        responseStream.write(JSON.stringify({ requestId, chatTime, ...o }) + (padded ? pad : "") + "\n");
+
+    if (!p.plan) {
+        write({ type: "response", data: { answer: noPlanToEdit(p.userMessage) } });
+        write({ type: "plan_error" });
+        return;
+    }
+
+    write({ type: "plan_start" }, true);
+    const result = await editPlan({
+        instruction: p.userMessage,
+        plan: p.plan,
+        chatHistory: await p.chatHistoryPromise.catch(() => []),
+        llmProvider: p.llmProvider,
+        llmModel: p.llmModel,
+    });
+    const thai = /[\u0E00-\u0E7F]/.test(p.userMessage);
+    const answer = result
+        ? result.reply || (thai ? `อัปเดตแผนแล้ว (v${result.plan.version})` : `Updated the plan (v${result.plan.version}).`)
+        : thai
+          ? "แก้ไขแผนไม่สำเร็จในครั้งนี้ ลองพิมพ์คำสั่งใหม่อีกครั้ง"
+          : "I could not apply that change this time. Try rephrasing the instruction.";
+    write({ type: "response", data: { answer } });
+    write(result ? { type: "plan", plan: result.plan } : { type: "plan_error" });
+
+    await persistChatTurn({
+        chatSessionId: p.chatSessionId,
+        userId: p.userId,
+        chatTime,
+        userInput: p.userMessage,
+        aiAnswer: answer,
+        mode: "edit",
+        ...(result ? { planJson: JSON.stringify(result.plan) } : {}),
+    });
+}
+
+function noPlanToEdit(userMessage: string): string {
+    return /[\u0E00-\u0E7F]/.test(userMessage)
+        ? "ยังไม่มีแผนให้แก้ไข เปลี่ยนเป็นโหมดวางแผนเพื่อสร้างแผนก่อน"
+        : "There is no plan to edit yet. Switch to Plan mode to build one first.";
+}
+
 // @ts-ignore - awslambda is provided by the AWS runtime
 export const handler = awslambda.streamifyResponse(
     async (event: CallerEvent, responseStream: HttpResponseStream, _context: Context) => {
@@ -330,7 +393,10 @@ export const handler = awslambda.streamifyResponse(
         // Ask (default) answers step by step. Plan runs the full pipeline
         // (never the fast path) and then the planner, which builds a costed,
         // priority-ordered action plan shown beside the chat.
-        const mode: "ask" | "plan" = body?.mode === "plan" ? "plan" : "ask";
+        // Edit changes the current plan from a chat instruction with one LLM
+        // call and no retrieval (cheap), see editPlan.
+        const mode: "ask" | "plan" | "edit" =
+            body?.mode === "plan" ? "plan" : body?.mode === "edit" ? "edit" : "ask";
         // Stable across turns when the client sends it; fallback keeps the
         // write working for callers that don't. Resolved BEFORE history
         // fetch since fetchChatContext needs it as the query key.
@@ -426,6 +492,32 @@ export const handler = awslambda.streamifyResponse(
                     message: "Running orchestrator → workers → synthesizer workflow",
                     query: userMessage
                 }) + pad + "\n");
+            }
+
+            // The plan on the user's screen (maybe edited by hand) is the one
+            // to revise. Fall back to the latest stored plan of the session.
+            const currentPlan = (): CommunityPlan | null =>
+                planFromClient(body?.plan) ??
+                classifyLookbackRows
+                    .map((r) => parseStoredPlan(r.planJson))
+                    .find((p): p is CommunityPlan => !!p) ??
+                null;
+
+            if (mode === "edit") {
+                await runPlanEdit({
+                    responseStream,
+                    requestId,
+                    chatSessionId,
+                    chatTime,
+                    userId: caller.userId,
+                    userMessage,
+                    plan: currentPlan(),
+                    chatHistoryPromise,
+                    llmProvider,
+                    llmModel: process.env.PLAN_EDITOR_MODEL || process.env.PLANNER_MODEL || synthesizerModel,
+                    pad,
+                });
+                return;
             }
 
             const previousTurns: PreviousTurnContext[] = classifyLookbackRows.map((r) => ({
@@ -532,10 +624,8 @@ export const handler = awslambda.streamifyResponse(
                     chatTime: chatTime,
                 }) + pad + "\n");
 
-                // Revise the latest plan of this session, if there is one.
-                const previousPlan = classifyLookbackRows
-                    .map((r) => parseStoredPlan(r.planJson))
-                    .find((p): p is CommunityPlan => !!p) ?? null;
+                // Revise the current plan of this session, if there is one.
+                const previousPlan = currentPlan();
 
                 plan = await generatePlan({
                     userQuery: userMessage,

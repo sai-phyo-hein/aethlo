@@ -171,6 +171,11 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
               {t("mode.plan")}
             </span>
           )}
+          {message.mode === "edit" && (
+            <span className="rounded-full bg-violet-100 px-1.5 py-px text-[10px] font-medium text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">
+              {t("mode.edit")}
+            </span>
+          )}
           {message.timestamp.toLocaleTimeString([], {
             hour: "2-digit",
             minute: "2-digit",

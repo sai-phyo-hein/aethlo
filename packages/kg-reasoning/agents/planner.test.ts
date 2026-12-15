@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { normalizePlan, extractJsonObject, parseStoredPlan } from "./planner";
+import { normalizePlan, extractJsonObject, parseStoredPlan, planFromClient } from "./planner";
 
 const now = new Date("2026-12-15T00:00:00Z");
 
@@ -64,5 +64,24 @@ describe("extractJsonObject / parseStoredPlan", () => {
         expect(parseStoredPlan(undefined)).toBeNull();
         expect(parseStoredPlan("{bad")).toBeNull();
         expect(parseStoredPlan(JSON.stringify({ actions: [] }))).toEqual({ actions: [] });
+    });
+});
+
+describe("planFromClient", () => {
+    it("keeps the version of a plan sent by the browser", () => {
+        const p = planFromClient({ version: 4, title: "x", actions: [{ title: "a", cost: { min: 5, max: 1 } }] }, now)!;
+        expect(p.version).toBe(4);
+        expect(p.actions[0].cost).toMatchObject({ min: 1, max: 5 });
+        expect(p.totalCost).toEqual({ min: 1, max: 5 });
+    });
+
+    it("refuses what is not a plan", () => {
+        expect(planFromClient(null)).toBeNull();
+        expect(planFromClient("plan")).toBeNull();
+        expect(planFromClient({ version: 2, actions: [] })).toBeNull();
+    });
+
+    it("starts at version 1 when the version is missing or bad", () => {
+        expect(planFromClient({ version: -3, actions: [{ title: "a" }] })!.version).toBe(1);
     });
 });

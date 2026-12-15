@@ -1,7 +1,8 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, QueryCommand, BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, QueryCommand, BatchWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getCaller } from "./auth";
+import { planFromClient } from "./agents/plan-schema";
 
 // Read API for the ChatMessages log. Non-streaming (buffered Function URL),
 // unlike the streaming ChatHandler. SST externalizes @aws-sdk/*, so the Lambda
@@ -270,6 +271,38 @@ export const handler = async (event: FunctionUrlEvent) => {
                 // show for this turn.
                 return json(404, { error: "Evidence not found", key });
             }
+        }
+
+        if (action === "savePlan") {
+            // The user edited the plan by hand in the plan panel: store it on
+            // the turn that holds the session's current plan, so it comes
+            // back when the session is reopened and the next Plan or Edit
+            // turn revises this version.
+            const sid = body.chatSessionId;
+            const ct = body.chatTime;
+            if (typeof sid !== "string" || typeof ct !== "string" || !sid || !ct || ct === DIGEST_CHAT_TIME) {
+                return json(400, { error: "chatSessionId and chatTime required" });
+            }
+            const plan = planFromClient(body.plan);
+            if (!plan) return json(400, { error: "A plan with at least one titled action is required" });
+            try {
+                await ddb.send(
+                    new UpdateCommand({
+                        TableName: tableName,
+                        Key: { chatSessionId: sid, chatTime: ct },
+                        UpdateExpression: "SET planJson = :p",
+                        // Only an existing turn of the caller's own.
+                        ConditionExpression: "attribute_exists(chatTime) AND userId = :uid",
+                        ExpressionAttributeValues: { ":p": JSON.stringify(plan), ":uid": caller.userId },
+                    })
+                );
+            } catch (e) {
+                if ((e as { name?: string })?.name === "ConditionalCheckFailedException") {
+                    return json(404, { error: "Turn not found" });
+                }
+                throw e;
+            }
+            return json(200, { plan });
         }
 
         if (action === "delete") {

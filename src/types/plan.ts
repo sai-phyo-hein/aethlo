@@ -2,7 +2,11 @@
 // packages/kg-reasoning/agents/planner.ts (frontend and Lambdas are bundled
 // separately, so the type is duplicated rather than imported).
 
-export type ChatMode = "ask" | "plan";
+/**
+ * ask: step-by-step answers. plan: full pipeline + planner (costly).
+ * edit: change the current plan from a chat instruction (cheap, no retrieval).
+ */
+export type ChatMode = "ask" | "plan" | "edit";
 
 export type PriorityLevel = "high" | "medium" | "low";
 

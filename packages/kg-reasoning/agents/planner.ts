@@ -25,85 +25,17 @@ import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { getReasoningLLM } from "../utils/model-setup";
 import type { ChatTurn } from "../workflows/state";
 
-export type PriorityLevel = "high" | "medium" | "low";
+import {
+    normalizePlan,
+    extractJsonObject,
+    type CommunityPlan,
+} from "./plan-schema";
 
-export interface Range {
-    min: number;
-    max: number;
-}
-
-export interface CostItem {
-    item: string;
-    amount: number;
-}
-
-export interface PlanAction {
-    /** 1 = do first. Unique and contiguous after normalizePlan. */
-    priority: number;
-    priorityLevel: PriorityLevel;
-    title: string;
-    description: string;
-    /** Why this action sits at this priority. */
-    rationale: string;
-    steps: string[];
-    /** Who leads it (village committee, sub-district office, ...). */
-    owner: string;
-    cost: Range & { breakdown: CostItem[] };
-    durationWeeks: Range;
-    /** Week the action starts, counted from week 0 of the plan. */
-    startWeek: number;
-    /** Priorities of the actions that must finish first. */
-    dependsOn: number[];
-    /** How to tell it worked. */
-    successMeasure: string;
-}
-
-export interface CommunityPlan {
-    title: string;
-    community: string;
-    problem: string;
-    goal: string;
-    summary: string;
-    currency: string;
-    actions: PlanAction[];
-    /** Sum of the actions' cost ranges. */
-    totalCost: Range;
-    /** Latest (startWeek + duration) over all actions. */
-    totalDurationWeeks: Range;
-    risks: { risk: string; mitigation: string }[];
-    assumptions: string[];
-    openQuestions: string[];
-    /** Short facts from the evidence the plan rests on. */
-    evidence: string[];
-    generatedAt: string;
-    /** 1 for the first plan of a session, +1 for each refinement. */
-    version: number;
-}
+export * from "./plan-schema";
 
 const MAX_EVIDENCE_CHARS = 60_000;
-const MAX_ACTIONS = 12;
 
-const PLANNER_SYSTEM_PROMPT = `You are a community development planner working with Thai local communities (villages, sub-districts).
-You turn a community problem into a practical, costed action plan that a village committee or local government office could follow.
-
-You get:
-- the user's latest request and the conversation so far,
-- the answer the assistant just gave,
-- evidence retrieved from the community knowledge base (field notes, surveys, documents),
-- possibly the previous version of the plan, which you must REVISE rather than replace, keeping what still fits and applying the user's latest request.
-
-Rules:
-- Ground the plan in the evidence. When the evidence names a place, a group, a resource or a number, use it. Put the key facts you relied on in "evidence" (short sentences).
-- When something needed for a sound plan is missing, still produce the best plan you can, state the gap in "assumptions", and ask about it in "openQuestions" (at most 5).
-- Order actions by priority: 1 is what to do first. Higher priority goes to actions that are urgent, unblock others, are cheap with high impact, or that the community already has the capacity for. Explain each placement in "rationale".
-- Costs are realistic estimates in Thai baht (THB) at current local prices, as a min-max range per action, with a breakdown of the main cost items (labour, materials, training, equipment, travel...). Use 0 for actions that only need volunteer time.
-- Time is in weeks: durationWeeks is a min-max range, startWeek is when the action can start counting from week 0 (respect dependsOn).
-- Name a realistic owner for each action (e.g. village headman, sub-district administrative organization (SAO/อบต.), village health volunteers (อสม.), community enterprise group, school).
-- 3 to 8 actions, each with 2 to 6 concrete steps.
-- Write every text field in the SAME language as the user's latest request (Thai or English).
-
-Reply with ONE JSON object and nothing else, in this shape:
-{
+const PLAN_JSON_SHAPE = `{
   "title": string,
   "community": string,
   "problem": string,
@@ -132,174 +64,27 @@ Reply with ONE JSON object and nothing else, in this shape:
   "evidence": string[]
 }`;
 
-// ---------------------------------------------------------------------------
-// Normalization (pure; unit-tested)
-// ---------------------------------------------------------------------------
+const PLANNER_SYSTEM_PROMPT = `You are a community development planner working with Thai local communities (villages, sub-districts).
+You turn a community problem into a practical, costed action plan that a village committee or local government office could follow.
 
-function str(v: unknown, fallback = ""): string {
-    return typeof v === "string" ? v.trim() : typeof v === "number" ? String(v) : fallback;
-}
+You get:
+- the user's latest request and the conversation so far,
+- the answer the assistant just gave,
+- evidence retrieved from the community knowledge base (field notes, surveys, documents),
+- possibly the previous version of the plan, which you must REVISE rather than replace, keeping what still fits and applying the user's latest request.
 
-function num(v: unknown): number {
-    const n = typeof v === "number" ? v : typeof v === "string" ? Number(v.replace(/[^0-9.-]/g, "")) : NaN;
-    return Number.isFinite(n) && n > 0 ? n : 0;
-}
+Rules:
+- Ground the plan in the evidence. When the evidence names a place, a group, a resource or a number, use it. Put the key facts you relied on in "evidence" (short sentences).
+- When something needed for a sound plan is missing, still produce the best plan you can, state the gap in "assumptions", and ask about it in "openQuestions" (at most 5).
+- Order actions by priority: 1 is what to do first. Higher priority goes to actions that are urgent, unblock others, are cheap with high impact, or that the community already has the capacity for. Explain each placement in "rationale".
+- Costs are realistic estimates in Thai baht (THB) at current local prices, as a min-max range per action, with a breakdown of the main cost items (labour, materials, training, equipment, travel...). Use 0 for actions that only need volunteer time.
+- Time is in weeks: durationWeeks is a min-max range, startWeek is when the action can start counting from week 0 (respect dependsOn).
+- Name a realistic owner for each action (e.g. village headman, sub-district administrative organization (SAO/อบต.), village health volunteers (อสม.), community enterprise group, school).
+- 3 to 8 actions, each with 2 to 6 concrete steps.
+- Write every text field in the SAME language as the user's latest request (Thai or English).
 
-function strList(v: unknown, max = 20): string[] {
-    return Array.isArray(v) ? v.map((x) => str(x)).filter(Boolean).slice(0, max) : [];
-}
-
-function range(v: unknown): Range {
-    // A bare number is a point estimate.
-    if (typeof v === "number" || typeof v === "string") {
-        const n = Math.round(num(v));
-        return { min: n, max: n };
-    }
-    const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
-    const a = num(o.min);
-    const b = num(o.max) || a; // missing max: point estimate
-    return { min: Math.round(Math.min(a, b)), max: Math.round(Math.max(a, b)) };
-}
-
-function priorityLevel(v: unknown): PriorityLevel {
-    const s = str(v).toLowerCase();
-    return s === "high" || s === "low" ? s : "medium";
-}
-
-/**
- * Turn the model's JSON into a well-formed CommunityPlan, or null when there
- * is no usable action in it. Actions are sorted by the model's priority and
- * renumbered 1..n; dependsOn is remapped to the new numbers and dependencies
- * on unknown or later actions are dropped. Totals are recomputed.
- */
-export function normalizePlan(raw: unknown, version = 1, now = new Date()): CommunityPlan | null {
-    if (!raw || typeof raw !== "object") return null;
-    const r = raw as Record<string, unknown>;
-    const rawActions = Array.isArray(r.actions) ? r.actions : [];
-
-    const parsed = rawActions
-        .filter((a): a is Record<string, unknown> => !!a && typeof a === "object")
-        .map((a, i) => ({ a, oldPriority: num(a.priority) || i + 1, index: i }))
-        .filter(({ a }) => str(a.title))
-        .sort((x, y) => x.oldPriority - y.oldPriority || x.index - y.index)
-        .slice(0, MAX_ACTIONS);
-
-    if (parsed.length === 0) return null;
-
-    const renumber = new Map<number, number>();
-    parsed.forEach(({ oldPriority }, i) => {
-        if (!renumber.has(oldPriority)) renumber.set(oldPriority, i + 1);
-    });
-
-    const actions: PlanAction[] = parsed.map(({ a }, i) => {
-        const priority = i + 1;
-        const costObj = (a.cost && typeof a.cost === "object" ? a.cost : {}) as Record<string, unknown>;
-        const breakdown = Array.isArray(costObj.breakdown)
-            ? costObj.breakdown
-                  .filter((b): b is Record<string, unknown> => !!b && typeof b === "object")
-                  .map((b) => ({ item: str(b.item), amount: Math.round(num(b.amount)) }))
-                  .filter((b) => b.item)
-                  .slice(0, 12)
-            : [];
-        let cost = range(a.cost);
-        if (cost.max === 0 && breakdown.length) {
-            const sum = breakdown.reduce((s, b) => s + b.amount, 0);
-            cost = { min: sum, max: sum };
-        }
-        const duration = range(a.durationWeeks);
-        if (duration.max === 0) {
-            duration.min = 1;
-            duration.max = 1;
-        }
-        const dependsOn = Array.isArray(a.dependsOn)
-            ? Array.from(
-                  new Set(
-                      a.dependsOn
-                          .map((d) => renumber.get(num(d)))
-                          .filter((d): d is number => typeof d === "number" && d < priority)
-                  )
-              )
-            : [];
-        return {
-            priority,
-            priorityLevel: priorityLevel(a.priorityLevel),
-            title: str(a.title),
-            description: str(a.description),
-            rationale: str(a.rationale),
-            steps: strList(a.steps, 10),
-            owner: str(a.owner),
-            cost: { ...cost, breakdown },
-            durationWeeks: duration,
-            startWeek: Math.round(num(a.startWeek)),
-            dependsOn,
-            successMeasure: str(a.successMeasure),
-        };
-    });
-
-    const totalCost = actions.reduce(
-        (t, a) => ({ min: t.min + a.cost.min, max: t.max + a.cost.max }),
-        { min: 0, max: 0 }
-    );
-    const totalDurationWeeks = actions.reduce(
-        (t, a) => ({
-            min: Math.max(t.min, a.startWeek + a.durationWeeks.min),
-            max: Math.max(t.max, a.startWeek + a.durationWeeks.max),
-        }),
-        { min: 0, max: 0 }
-    );
-
-    const risks = Array.isArray(r.risks)
-        ? r.risks
-              .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
-              .map((x) => ({ risk: str(x.risk), mitigation: str(x.mitigation) }))
-              .filter((x) => x.risk)
-              .slice(0, 10)
-        : [];
-
-    return {
-        title: str(r.title) || actions[0].title,
-        community: str(r.community),
-        problem: str(r.problem),
-        goal: str(r.goal),
-        summary: str(r.summary),
-        currency: str(r.currency) || "THB",
-        actions,
-        totalCost,
-        totalDurationWeeks,
-        risks,
-        assumptions: strList(r.assumptions, 10),
-        openQuestions: strList(r.openQuestions, 5),
-        evidence: strList(r.evidence, 12),
-        generatedAt: now.toISOString(),
-        version,
-    };
-}
-
-/** Pull the first JSON object out of a model reply (fenced or bare). */
-export function extractJsonObject(raw: string): unknown | null {
-    const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
-    let text = fence ? fence[1] : raw;
-    const first = text.indexOf("{");
-    const last = text.lastIndexOf("}");
-    if (first < 0 || last <= first) return null;
-    text = text.slice(first, last + 1);
-    try {
-        return JSON.parse(text);
-    } catch {
-        return null;
-    }
-}
-
-/** Parse a plan persisted on a turn row (JSON string). */
-export function parseStoredPlan(planJson: unknown): CommunityPlan | null {
-    if (typeof planJson !== "string" || !planJson) return null;
-    try {
-        const p = JSON.parse(planJson) as CommunityPlan;
-        return p && Array.isArray(p.actions) ? p : null;
-    } catch {
-        return null;
-    }
-}
+Reply with ONE JSON object and nothing else, in this shape:
+${PLAN_JSON_SHAPE}`;
 
 // ---------------------------------------------------------------------------
 // The LLM step
@@ -340,6 +125,14 @@ function formatHistory(turns: ChatTurn[]): string {
         .join("\n\n");
 }
 
+function replyText(content: unknown): string {
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    return content
+        .map((c) => (typeof c === "string" ? c : c && typeof c === "object" && "text" in c && typeof c.text === "string" ? c.text : ""))
+        .join("");
+}
+
 /**
  * Build the plan for this turn. Returns null (never throws) when the model
  * gives nothing usable, so a planner failure never breaks the answer.
@@ -364,16 +157,81 @@ export async function generatePlan(input: PlannerInput): Promise<CommunityPlan |
             new SystemMessage({ content: PLANNER_SYSTEM_PROMPT }),
             new HumanMessage({ content: sections.join("\n\n") }),
         ]);
-        const text = typeof response.content === "string"
-            ? response.content
-            : Array.isArray(response.content)
-              ? response.content.map((c) => (typeof c === "string" ? c : "text" in c && typeof c.text === "string" ? c.text : "")).join("")
-              : "";
+        const text = replyText(response.content);
         const plan = normalizePlan(extractJsonObject(text), (input.previousPlan?.version ?? 0) + 1);
         if (!plan) console.warn(`[Planner] Model reply had no usable plan: ${text.slice(0, 500)}`);
         return plan;
     } catch (e) {
         console.error("[Planner] Plan generation failed:", e);
+        return null;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edit mode: change the current plan from a chat instruction
+// ---------------------------------------------------------------------------
+
+const PLAN_EDITOR_SYSTEM_PROMPT = `You edit an existing community action plan (Thai local communities: villages, sub-districts) on the user's instruction.
+
+You get the current plan as JSON, the user's instruction, and the conversation so far. The user may have edited the plan by hand: treat the current plan as the truth.
+
+Rules:
+- Apply exactly what the instruction asks: change, add, remove or reorder actions, adjust costs, times, owners, steps, risks, and so on. Keep everything else as it is, word for word.
+- Keep the plan consistent after the change: priorities 1..n in the order to do them, dependsOn pointing at the new priority numbers, startWeek respecting dependencies, cost ranges matching their breakdowns. Totals are recomputed for you, so leave them out.
+- Costs are in Thai baht (THB); time is in weeks.
+- Do not invent new evidence. If the instruction needs facts you do not have, make the change with a sensible estimate and add an assumption.
+- If the instruction is unclear or cannot be applied, return the plan unchanged and say why in "reply".
+- Write "reply" (one or two short sentences saying what you changed) and any new or changed text in the SAME language as the instruction (Thai or English).
+
+Reply with ONE JSON object and nothing else, in this shape:
+{
+  "reply": string,
+  "plan": ${PLAN_JSON_SHAPE.replace(/\n/g, "\n  ")}
+}`;
+
+export interface PlanEditInput {
+    instruction: string;
+    plan: CommunityPlan;
+    chatHistory?: ChatTurn[];
+    llmProvider: string;
+    llmModel: string;
+}
+
+export interface PlanEditResult {
+    plan: CommunityPlan;
+    /** Short note for the chat on what changed. */
+    reply: string;
+}
+
+/**
+ * Edit mode: apply a chat instruction ("make step 3 cheaper", "drop the
+ * training") to the current plan with one LLM call and no retrieval, so it is
+ * quick and cheap. Returns null (never throws) when nothing usable came back.
+ */
+export async function editPlan(input: PlanEditInput): Promise<PlanEditResult | null> {
+    const sections = [
+        `## Current plan\n${JSON.stringify({ ...input.plan, generatedAt: undefined, version: undefined, totalCost: undefined, totalDurationWeeks: undefined })}`,
+        input.chatHistory?.length ? `## Conversation so far\n${formatHistory(input.chatHistory)}` : "",
+        `## The user's instruction\n${input.instruction}`,
+    ].filter(Boolean);
+
+    try {
+        const llm = await getReasoningLLM(input.llmProvider, input.llmModel, 0.1);
+        const response = await llm.invoke([
+            new SystemMessage({ content: PLAN_EDITOR_SYSTEM_PROMPT }),
+            new HumanMessage({ content: sections.join("\n\n") }),
+        ]);
+        const text = replyText(response.content);
+        const raw = extractJsonObject(text) as { reply?: unknown; plan?: unknown } | null;
+        const plan = normalizePlan(raw?.plan ?? raw, input.plan.version + 1);
+        if (!plan) {
+            console.warn(`[Planner] Edit reply had no usable plan: ${text.slice(0, 500)}`);
+            return null;
+        }
+        const reply = typeof raw?.reply === "string" ? raw.reply.trim() : "";
+        return { plan, reply };
+    } catch (e) {
+        console.error("[Planner] Plan edit failed:", e);
         return null;
     }
 }
