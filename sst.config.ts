@@ -64,17 +64,17 @@ export default $config({
       environment: {
         REASONING_PROVIDER: "openrouter",
         EMBEDDING_PROVIDER: "openrouter",
-        ORCHESTRATOR_MODEL: "openai/gpt-4.1-mini",
-        WORKER_MODEL: "openai/gpt-4.1-mini",
-        SYNTHESIZER_MODEL: "openai/gpt-4.1-mini",
+        ORCHESTRATOR_MODEL: "openai/gpt-6-luna",
+        WORKER_MODEL: "openai/gpt-6-luna",
+        SYNTHESIZER_MODEL: "openai/gpt-6-luna",
         // "lead": one lead agent plans each answer and spawns village
         // workers (packages/kg-reasoning/workflows/lead-agent.ts).
         // "pipeline": the fixed fast/full/registry routing.
         AGENT_MODE: "lead",
-        LEAD_MODEL: "openai/gpt-4.1",
-        LEAD_WORKER_MODEL: "openai/gpt-4.1-mini",
+        LEAD_MODEL: "openai/gpt-6.1-terra",
+        LEAD_WORKER_MODEL: "openai/gpt-6-luna",
         // Builds the action plan in Plan mode (packages/kg-reasoning/agents/planner.ts).
-        PLANNER_MODEL: "openai/gpt-4.1-mini",
+        PLANNER_MODEL: "openai/gpt-6.1-terra",
         OPENAI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
         EVIDENCE_EMBEDDING_MODEL: "openai/text-embedding-3-large",
         SOURCE_DOC_BUCKET: "cmu-ci-documents",
