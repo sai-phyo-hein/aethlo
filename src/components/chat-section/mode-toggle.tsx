@@ -1,77 +1,107 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { MessageCircle, ClipboardList, AlertTriangle } from "lucide-react";
+import { MessageCircle, ClipboardList, AlertTriangle, ChevronDown, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useChatStore } from "@/store/useChatStore";
 import type { ChatMode } from "@/types/plan";
 
+const MODES: { mode: ChatMode; Icon: typeof MessageCircle }[] = [
+  { mode: "ask", Icon: MessageCircle },
+  { mode: "plan", Icon: ClipboardList },
+];
+
 /**
- * Ask / Plan switch above the chat input.
+ * Ask / Plan picker: a small chip inside the chat input that opens a menu.
  *
  * Ask (default) is the normal step-by-step chat. Plan keeps that chat but
  * runs the full pipeline plus a planner on every turn, which costs much more,
- * so switching to Plan asks for confirmation first. Switching back to Ask
- * needs no confirmation.
+ * so choosing Plan asks for confirmation first. Going back to Ask needs none.
  */
 export const ModeToggle = ({ disabled = false }: { disabled?: boolean }) => {
   const { t } = useTranslation();
   const chatMode = useChatStore((s) => s.chatMode);
   const setChatMode = useChatStore((s) => s.setChatMode);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
 
   const choose = (mode: ChatMode) => {
-    if (disabled || mode === chatMode) return;
+    setMenuOpen(false);
+    if (mode === chatMode) return;
     if (mode === "plan") setConfirming(true);
     else setChatMode("ask");
   };
 
-  // Esc cancels the confirmation.
+  // Close the menu on an outside click; Esc closes the menu or the dialog.
   useEffect(() => {
-    if (!confirming) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setConfirming(false);
+    if (!menuOpen && !confirming) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuOpen && wrapRef.current && !wrapRef.current.contains(e.target as Node)) setMenuOpen(false);
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setMenuOpen(false);
+      setConfirming(false);
+    };
+    document.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [confirming]);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen, confirming]);
 
-  const segment = (mode: ChatMode, Icon: typeof MessageCircle, label: string, hint: string) => {
-    const active = chatMode === mode;
-    return (
-      <button
-        type="button"
-        role="radio"
-        aria-checked={active}
-        title={hint}
-        disabled={disabled}
-        onClick={() => choose(mode)}
-        className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
-          active
-            ? mode === "plan"
-              ? "bg-amber-500 text-white shadow-sm"
-              : "bg-[#4bb09a] text-white shadow-sm"
-            : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
-        }`}
-      >
-        <Icon className="h-3.5 w-3.5" />
-        {label}
-      </button>
-    );
-  };
+  const current = MODES.find((m) => m.mode === chatMode) ?? MODES[0];
+  const isPlan = chatMode === "plan";
 
   return (
     <>
-      <div className="flex items-center gap-2">
-        <div
-          role="radiogroup"
-          aria-label={t("mode.label")}
-          className="inline-flex items-center gap-0.5 rounded-full border border-zinc-200 bg-zinc-50 p-0.5 dark:border-zinc-700 dark:bg-zinc-800"
+      <div ref={wrapRef} className="relative">
+        <button
+          type="button"
+          disabled={disabled}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          aria-label={`${t("mode.label")}: ${t(`mode.${chatMode}`)}`}
+          title={isPlan ? t("mode.planActive") : t("mode.askHint")}
+          onClick={() => setMenuOpen((o) => !o)}
+          className={`flex h-7 items-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+            isPlan
+              ? "text-amber-600 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-amber-500/10"
+              : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700/60 dark:hover:text-zinc-100"
+          }`}
         >
-          {segment("ask", MessageCircle, t("mode.ask"), t("mode.askHint"))}
-          {segment("plan", ClipboardList, t("mode.plan"), t("mode.planHint"))}
-        </div>
-        {chatMode === "plan" && (
-          <span className="text-xs text-amber-600 dark:text-amber-400">{t("mode.planActive")}</span>
+          <current.Icon className="h-3.5 w-3.5" />
+          {t(`mode.${chatMode}`)}
+          <ChevronDown className="h-3 w-3 opacity-60" />
+        </button>
+
+        {menuOpen && (
+          <div
+            role="menu"
+            aria-label={t("mode.label")}
+            className="absolute bottom-full left-0 z-30 mb-1.5 w-60 rounded-lg border border-zinc-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-800"
+          >
+            {MODES.map(({ mode, Icon }) => (
+              <button
+                key={mode}
+                type="button"
+                role="menuitemradio"
+                aria-checked={chatMode === mode}
+                onClick={() => choose(mode)}
+                className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-700/60"
+              >
+                <Icon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${mode === "plan" ? "text-amber-500" : "text-zinc-500"}`} />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-medium text-zinc-900 dark:text-zinc-100">{t(`mode.${mode}`)}</span>
+                  <span className="block text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
+                    {t(mode === "plan" ? "mode.planHint" : "mode.askHint")}
+                  </span>
+                </span>
+                {chatMode === mode && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" />}
+              </button>
+            ))}
+          </div>
         )}
       </div>
 

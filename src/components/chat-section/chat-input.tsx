@@ -65,12 +65,9 @@ export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps)
 
   return (
     <div className="relative max-w-3xl mx-auto w-full">
-      <div className="mb-2">
-        <ModeToggle disabled={disabled} />
-      </div>
       <LaserBorder active={disabled}>
         <div
-          className="flex items-end gap-2 rounded-2xl overflow-visible bg-white dark:bg-zinc-800 transition-colors"
+          className="flex flex-col rounded-2xl overflow-visible bg-white dark:bg-zinc-800 transition-colors"
           style={{
             // When laser is active, use a thin neutral border so the glow
             // on the canvas above is clearly visible against it.
@@ -89,17 +86,21 @@ export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps)
             placeholder={chatMode === "plan" ? t("mode.placeholder") : t("chat.input.placeholder")}
             rows={1}
             disabled={disabled}
-            className="flex-1 resize-none px-4 py-1 bg-transparent focus:outline-none text-sm text-zinc-900 placeholder-zinc-400 dark:text-white dark:placeholder-zinc-500 max-h-32 overflow-y-auto disabled:opacity-50 disabled:cursor-not-allowed"
-            style={{ minHeight: "44px" }}
+            className="w-full resize-none px-4 pt-3 pb-1 bg-transparent focus:outline-none text-sm text-zinc-900 placeholder-zinc-400 dark:text-white dark:placeholder-zinc-500 max-h-32 overflow-y-auto disabled:opacity-50 disabled:cursor-not-allowed"
+            style={{ minHeight: "40px" }}
           />
-          <Button
-            onClick={handleSend}
-            disabled={!input.trim() || disabled}
-            className="m-1.5 h-9 w-9 rounded-xl bg-[#4bb09a] hover:bg-[#3d9684] disabled:bg-zinc-600 disabled:opacity-50"
-            size="icon"
-          >
-            <Send className="h-4 w-4 text-white" />
-          </Button>
+          {/* Footer: mode picker on the left, send on the right. */}
+          <div className="flex items-center justify-between gap-2 px-2 pb-1.5">
+            <ModeToggle disabled={disabled} />
+            <Button
+              onClick={handleSend}
+              disabled={!input.trim() || disabled}
+              className="h-8 w-8 rounded-lg bg-[#4bb09a] hover:bg-[#3d9684] disabled:bg-zinc-600 disabled:opacity-50"
+              size="icon"
+            >
+              <Send className="h-4 w-4 text-white" />
+            </Button>
+          </div>
         </div>
       </LaserBorder>
 
