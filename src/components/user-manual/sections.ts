@@ -10,7 +10,7 @@ export interface ManualSection {
   id: string;
   /** Screenshot file names (without .png), shown in this order. */
   images: string[];
-  /** Shown only to admins (the Manage Users chapter). */
+  /** Shown only to admins (Manage Users, Project backups). */
   adminOnly?: boolean;
 }
 
@@ -28,6 +28,7 @@ export const MANUAL_SECTIONS: ManualSection[] = [
   { id: "settings", images: ["account-menu"] },
   { id: "phone", images: ["phone-chat", "phone-plan"] },
   { id: "manageUsers", images: ["manage-users", "ses-email"], adminOnly: true },
+  { id: "projectBackups", images: ["project-backups"], adminOnly: true },
 ];
 
 /** Screenshot URL for a language; English is the fallback. */

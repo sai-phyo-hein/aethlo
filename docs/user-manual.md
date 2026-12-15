@@ -17,11 +17,12 @@
 11. [Language, theme and account](#11)
 12. [On a phone](#12)
 13. [Manage users (admins)](#13)
+14. [Project backups (admins)](#14)
 
 <a id="1"></a>
 ## 1. Sign in
 
-Aethlo has no passwords. You sign in with your work email and a one-time code that we email to you. Only people an admin has added can sign in.
+Aethlo has no passwords. You sign in with your work email and a one-time code that we email to you. Only people an admin has added can sign in. Under the logo, **What is Aethlo?** explains in a few lines what the app does and what its name means.
 
 1. Type your work email and press **Send code**.
 2. Open the email from Aethlo and copy the sign-in code.
@@ -40,7 +41,9 @@ Aethlo has no passwords. You sign in with your work email and a one-time code th
 >
 > - A code only works for a few minutes. If it has expired, send a new one.
 > - If you see "This email isn't registered for Aethlo", ask your admin to add you.
-> - The sun/moon button on the sign-in page switches between light and dark.
+> - If your account is new, first click the link in the verification email from Amazon Web Services. Codes can't reach you until you do.
+> - Aethlo opens in Thai. Use the globe button at the top right to switch to English; your choice is remembered on this browser.
+> - The sun/moon button switches between light and dark.
 
 <a id="2"></a>
 ## 2. The main screen
@@ -56,6 +59,7 @@ After you sign in you see three areas: the top bar, your list of chats on the le
 
 > **Good to know**
 >
+> - Hover over any button in the top bar to see its name.
 > - Press Enter to send. Press Shift+Enter to start a new line.
 
 <a id="3"></a>
@@ -79,10 +83,10 @@ A new chat shows cards with ready-made questions about the villages in the data.
 
 In **Ask** mode, the default, Aethlo searches the community data and answers step by step. You see what it is doing while it works.
 
-1. Type a question and press Enter, or press the send button.
+1. Type a question and press Enter, or press the round arrow button at the right of the box.
 2. While Aethlo works, the **Thinking** panel lists its steps. Press **Show details** to see more, or **Hide details** to fold them.
-3. The answer appears in a grey bubble. Broad questions get an overview first.
-4. Under the answer, click a **suggested follow-up question** to ask it next.
+3. The answer appears in a grey bubble. A broad question (about all the villages, say) gets an overview first: the main themes across the villages, then the details.
+4. Under the answer, click a **suggested follow-up question** to ask it next. Only the latest answer's suggestions can be clicked.
 5. Move the mouse over an answer to see its buttons: **Evidence**, **Copy** and **Download**.
 
 ![While Aethlo works, it lists its steps under Thinking.](../public/manual/en/thinking.webp)
@@ -118,7 +122,7 @@ Each answer is built from passages in the source documents. The Evidence window 
 
 While an answer is running, the send button turns into a **Stop** button. Use it if you asked the wrong thing or it is taking too long.
 
-1. Press **Stop** (the square button) while Aethlo is working.
+1. Press **Stop** (the round button with a square, where the send arrow was) while Aethlo is working.
 2. The answer is marked **Stopped**. Whatever had already arrived stays on screen.
 3. To run the same question again, press **Retry** under the stopped answer, or type "retry" (or "ลองใหม่").
 
@@ -212,13 +216,14 @@ Every conversation is saved, with its plan, so you can come back to it later. On
 The buttons on the right of the top bar change how Aethlo looks and let you sign out.
 
 1. **Moon / sun:** switch between light and dark mode.
-2. **Globe:** choose **English** or **Thai** (ไทย). Menus, cards and this manual change language.
+2. **Globe:** choose **English** or **Thai** (ไทย). Menus, cards and this manual change language. Aethlo starts in Thai, and the language you pick is remembered on this browser.
 3. **Person:** shows the email you are signed in with. Press **Log out** to sign out.
 
 ![Language, theme and account](../public/manual/en/account-menu.webp)
 
 > **Good to know**
 >
+> - Hover over a button to see its name.
 > - Log out on shared computers. Your chats stay saved for next time.
 
 <a id="12"></a>
@@ -262,4 +267,17 @@ Admins decide who can sign in. Open **Settings** (the gear in the top bar) and c
 >
 > - You can't change or remove your own account here.
 > - Role changes take effect at the person's next sign-in, within an hour.
-> - **Settings** also has **Project backups**: links to the live app, its source code and the data backups, with a contact address.
+
+<a id="14"></a>
+## 14. Project backups (admins)
+
+Everything needed to run, rebuild or restore Aethlo is listed in one place. Open **Settings** (the gear in the top bar) and choose **Project backups**.
+
+1. **Application:** the link to the live app, www.aethlo.site, and what the name Aethlo means.
+2. **Source code:** the three code repositories: the app (frontend and backend), document processing (turns the documents into the knowledge graph) and the daily job that keeps the databases alive.
+3. **Data backups:** the Hugging Face dataset with backups of the databases. It is gated: access must be requested.
+4. Click any row to open it in a new tab. The contact email for the project is at the bottom of the window.
+
+![The Project backups window.](../public/manual/en/project-backups.webp)
+
+*The Project backups window.*

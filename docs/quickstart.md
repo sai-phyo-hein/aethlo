@@ -4,7 +4,7 @@ One script does everything in `manual.md` that you actually need: SES, the Cogni
 
 ## Before you start
 
-- The three patches are applied to the repo.
+- The latest main of the repo (all patches applied).
 - AWS CLI v2, recent enough to have `aws login` (update it if `aws login help` fails).
 - Your AWS console user can deploy with SST and use `cognito-idp`, `sesv2` and `iam:CreateServiceLinkedRole`.
 - Node 20+.
@@ -28,11 +28,13 @@ If you skip `aws login`, the script runs it for you. To use a named profile, run
 The sign-in lasts up to 12 hours. SST can't read an `aws login` session by itself, so the script adds a small bridge profile (`default-aethlo`, or `<profile>-aethlo`) to `~/.aws/config` that hands SST fresh credentials. To deploy again later by hand, use the same bridge profile:
 
 ```bash
-. ./.aethlo-pool.env
-AWS_PROFILE=default-aethlo COGNITO_USER_POOL_ID="$USER_POOL_ID" COGNITO_CLIENT_ID="$CLIENT_ID" npx sst deploy --stage staging
+. ./.env.local
+AWS_PROFILE=default-aethlo COGNITO_USER_POOL_ID="$VITE_USER_POOL_ID" COGNITO_CLIENT_ID="$VITE_USER_POOL_CLIENT_ID" npx sst deploy --stage staging
 ```
 
-AWS emails you a verification link. Click it and the script carries on by itself. When it says **Done**, run `npm run dev` and sign in as that email. You get the code by email, and the settings icon (Manage Users) shows because you're in `admins`.
+The script finds the pool by its name, `aethlo-users`, in AWS. Re-running it from any folder reuses that pool and never makes a second one. If it finds two, it stops and tells you which ones to clean up.
+
+AWS emails you a verification link. Click it and the script carries on by itself. When it says **Done**, run `npm run dev` and sign in as that email. You get the code by email, and the settings icon (Manage Users, Project backups) shows because you're in `admins`. The app opens in Thai; switch with the globe button. For how to use the app, see the user manual ((i) button in the top bar, or `docs/user-manual.md`).
 
 Optional overrides: `AWS_REGION` (default `ap-southeast-1`), `SENDER` (FROM address, default your admin email), `STAGE` (SST stage, default `staging`; use `STAGE=production` for the real one).
 
@@ -52,8 +54,8 @@ If the app builds on Amplify Hosting, add `VITE_USER_POOL_ID` and `VITE_USER_POO
 ## Undo
 
 ```bash
-. ./.aethlo-pool.env
-aws cognito-idp delete-user-pool --user-pool-id "$USER_POOL_ID" --region ap-southeast-1
+. ./.env.local
+aws cognito-idp delete-user-pool --user-pool-id "$VITE_USER_POOL_ID" --region ap-southeast-1
 ```
 
 
@@ -62,7 +64,7 @@ Manage Users does this for you: adding a user creates their SES email identity, 
 ```bash
 aws sesv2 create-email-identity --email-identity them@example.com --region ap-southeast-1 --profile default-aethlo
 ```
-- users will need to verify their emails
+- Users need to click the verification link before codes can reach them.
 
 ## List users in SES list
 ```bash

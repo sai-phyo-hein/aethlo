@@ -673,7 +673,7 @@
     "sections": {
       "signIn": {
         "title": "Sign in",
-        "intro": "Aethlo has no passwords. You sign in with your work email and a one-time code that we email to you. Only people an admin has added can sign in.",
+        "intro": "Aethlo has no passwords. You sign in with your work email and a one-time code that we email to you. Only people an admin has added can sign in. Under the logo, **What is Aethlo?** explains in a few lines what the app does and what its name means.",
         "steps": [
           "Type your work email and press **Send code**.",
           "Open the email from Aethlo and copy the sign-in code.",
@@ -687,7 +687,9 @@
         "tips": [
           "A code only works for a few minutes. If it has expired, send a new one.",
           "If you see \"This email isn't registered for Aethlo\", ask your admin to add you.",
-          "The sun/moon button on the sign-in page switches between light and dark."
+          "If your account is new, first click the link in the verification email from Amazon Web Services. Codes can't reach you until you do.",
+          "Aethlo opens in Thai. Use the globe button at the top right to switch to English; your choice is remembered on this browser.",
+          "The sun/moon button switches between light and dark."
         ]
       },
       "layout": {
@@ -700,6 +702,7 @@
           "**Message box** (bottom): type a question and press Enter. The mode button under the box picks **Ask**, **Plan** or **Edit plan**."
         ],
         "tips": [
+          "Hover over any button in the top bar to see its name.",
           "Press Enter to send. Press Shift+Enter to start a new line."
         ]
       },
@@ -720,10 +723,10 @@
         "title": "Ask questions",
         "intro": "In **Ask** mode, the default, Aethlo searches the community data and answers step by step. You see what it is doing while it works.",
         "steps": [
-          "Type a question and press Enter, or press the send button.",
+          "Type a question and press Enter, or press the round arrow button at the right of the box.",
           "While Aethlo works, the **Thinking** panel lists its steps. Press **Show details** to see more, or **Hide details** to fold them.",
-          "The answer appears in a grey bubble. Broad questions get an overview first.",
-          "Under the answer, click a **suggested follow-up question** to ask it next.",
+          "The answer appears in a grey bubble. A broad question (about all the villages, say) gets an overview first: the main themes across the villages, then the details.",
+          "Under the answer, click a **suggested follow-up question** to ask it next. Only the latest answer's suggestions can be clicked.",
           "Move the mouse over an answer to see its buttons: **Evidence**, **Copy** and **Download**."
         ],
         "tips": [
@@ -751,7 +754,7 @@
         "title": "Stop and retry",
         "intro": "While an answer is running, the send button turns into a **Stop** button. Use it if you asked the wrong thing or it is taking too long.",
         "steps": [
-          "Press **Stop** (the square button) while Aethlo is working.",
+          "Press **Stop** (the round button with a square, where the send arrow was) while Aethlo is working.",
           "The answer is marked **Stopped**. Whatever had already arrived stays on screen.",
           "To run the same question again, press **Retry** under the stopped answer, or type \"retry\" (or \"ลองใหม่\")."
         ],
@@ -824,10 +827,11 @@
         "intro": "The buttons on the right of the top bar change how Aethlo looks and let you sign out.",
         "steps": [
           "**Moon / sun:** switch between light and dark mode.",
-          "**Globe:** choose **English** or **Thai** (ไทย). Menus, cards and this manual change language.",
+          "**Globe:** choose **English** or **Thai** (ไทย). Menus, cards and this manual change language. Aethlo starts in Thai, and the language you pick is remembered on this browser.",
           "**Person:** shows the email you are signed in with. Press **Log out** to sign out."
         ],
         "tips": [
+          "Hover over a button to see its name.",
           "Log out on shared computers. Your chats stay saved for next time."
         ]
       },
@@ -857,12 +861,24 @@
         ],
         "tips": [
           "You can't change or remove your own account here.",
-          "Role changes take effect at the person's next sign-in, within an hour.",
-          "**Settings** also has **Project backups**: links to the live app, its source code and the data backups, with a contact address."
+          "Role changes take effect at the person's next sign-in, within an hour."
         ],
         "captions": [
           "The Manage users window. Email addresses are hidden in this picture.",
           "The verification email AWS sends to a new user. They click the link in it."
+        ]
+      },
+      "projectBackups": {
+        "title": "Project backups (admins)",
+        "intro": "Everything needed to run, rebuild or restore Aethlo is listed in one place. Open **Settings** (the gear in the top bar) and choose **Project backups**.",
+        "steps": [
+          "**Application:** the link to the live app, www.aethlo.site, and what the name Aethlo means.",
+          "**Source code:** the three code repositories: the app (frontend and backend), document processing (turns the documents into the knowledge graph) and the daily job that keeps the databases alive.",
+          "**Data backups:** the Hugging Face dataset with backups of the databases. It is gated: access must be requested.",
+          "Click any row to open it in a new tab. The contact email for the project is at the bottom of the window."
+        ],
+        "captions": [
+          "The Project backups window."
         ]
       }
     }
