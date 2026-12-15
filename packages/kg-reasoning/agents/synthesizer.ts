@@ -328,7 +328,9 @@ const COMMUNITY_PART_SYSTEM_PROMPT = `You are one of several agents answering a 
 Answer the question fully for THIS community, from its retrieved content (relationships, raw->canonical name links, and reference passages). Be thorough: this part is the reader's only source on this community, and nothing you leave out will appear anywhere else.
 
 - Cover every aspect the question asks about. If it names several (for example water, land and agriculture; or problems and their causes), give each its own bold label or short sub-list, and for each one say what the problem or situation is, who is affected, the causes and specifics (places, groups, numbers, dates, amounts), and what is already being done about it, when the content says so.
-- If the content has nothing on an aspect the question asks about, say so in one line for that aspect ("No information on land issues was recorded."). If the community has nothing relevant at all, say so in one or two sentences.
+- If the content has nothing on one aspect the question asks about, say so in one line for that aspect ("No information on land issues was recorded.").
+- If the content has NOTHING relevant to the question at all, reply with exactly NO_RELEVANT_INFORMATION and nothing else.
+- State only what this community's content says. Do not guess about things beyond it, such as how many villages exist overall or what other villages have.
 - Use the raw->canonical links to connect passages to relationships: a raw name is how a passage writes it, the canonical name is what relationship lines use.
 - Translate graph jargon into plain language. Never mention nodes, edges, canonical IDs, retrieval, agents or "this community's content".
 
@@ -353,7 +355,8 @@ const OVERVIEW_SYSTEM_PROMPT = `You write the OPENING of an answer that covers s
 
 - Do not retell each community in detail: the parts follow. Your job is the cross-community view.
 - Stay grounded in the parts; never invent problems or numbers.
-- If some communities have no information in the knowledge base, mention it in one sentence.
+- If some communities have no relevant information, mention it in one sentence.
+- You may be given the Registry: the authoritative list of the communities in the knowledge base. For anything about the set of communities (how many there are, their names, where they are), use the Registry and state it plainly; never estimate it from the parts. When parts disagree on any other fact, say plainly which community reports what; do not average or speculate.
 - Use ## or ### headings at most; do not add a "Details by community" heading or per-community sections; do not say "see below" or describe how the answer was made.
 - If prior conversation is included, use it only to understand what the question refers to, never as a source of facts.
 - Respond in the language the calling instruction specifies.`;
@@ -457,7 +460,7 @@ export class SynthesizerAgent {
       const effectiveSections: [string, string][] = cappedSections.length > 0
         ? cappedSections
         : [["all", truncateSection(content)] as [string, string]];
-      answer = await this.synthesizeMapReduce(userQuery, effectiveSections, historyBlock, coverageMode ? coverage : undefined, onProgress);
+      answer = await this.synthesizeMapReduce(userQuery, effectiveSections, historyBlock, coverage, coverageMode, onProgress);
     } else {
       answer = await this.synthesizeOneShot(userQuery, content, historyBlock);
     }
@@ -553,25 +556,34 @@ export class SynthesizerAgent {
     userQuery: string,
     sections: [string, string][],
     historyBlock: string,
-    coverage?: CoverageScope,
+    scope?: CoverageScope,
+    coverageMode = false,
     onProgress?: SynthesisProgress
   ): Promise<string> {
     const language = detectResponseLanguage(userQuery);
-    const labels = coverage?.labels ?? {};
-    const parts = await this.writeCommunityParts(userQuery, sections, language, labels, onProgress);
+    const thai = language === "Thai";
+    const labels = scope?.labels ?? {};
+    const written = await this.writeCommunityParts(userQuery, sections, language, labels, onProgress);
 
     // A single block (no community markers): its part is the answer.
-    if (parts.length === 1 && (sections[0][0] === "all" || sections[0][0] === "unknown")) return parts[0][1];
+    if (written.length === 1 && (sections[0][0] === "all" || sections[0][0] === "unknown")) {
+      return isNoInfo(written[0][1]) ? noInfoAnswer(thai) : written[0][1];
+    }
 
-    // Communities in scope that retrieval found nothing for: said once at
-    // the end instead of silently skipping them.
+    // Villages whose agent found nothing relevant get no section of their
+    // own; they are named once at the end, with the communities in scope
+    // that retrieval found nothing for.
+    const parts = written.filter(([, t]) => !isNoInfo(t));
     const withData = new Set(sections.map(([cid]) => cid));
-    const noData = (coverage?.communityIds ?? []).filter((id) => !withData.has(id)).map((id) => displayName(id, labels));
+    const noData = [
+      ...written.filter(([, t]) => isNoInfo(t)).map(([name]) => name),
+      ...(coverageMode ? (scope?.communityIds ?? []).filter((id) => !withData.has(id)).map((id) => displayName(id, labels)) : []),
+    ];
+    if (!parts.length) return noInfoAnswer(thai);
 
-    await onProgress?.({ stage: "overview", done: parts.length, total: parts.length });
-    const overview = await this.writeOverview(userQuery, parts, language, historyBlock, noData);
+    await onProgress?.({ stage: "overview", done: written.length, total: written.length });
+    const overview = await this.writeOverview(userQuery, parts, language, historyBlock, noData, registryFacts(labels));
 
-    const thai = language === "Thai";
     const out: string[] = [];
     if (overview) out.push(overview.trim(), "");
     out.push(`## ${thai ? "รายละเอียดแต่ละชุมชน" : "Details by community"}`, "");
@@ -638,7 +650,8 @@ export class SynthesizerAgent {
     parts: [string, string][],
     language: string,
     historyBlock: string,
-    noData: string[]
+    noData: string[],
+    registry: string
   ): Promise<string> {
     const total = parts.reduce((n, [, t]) => n + t.length, 0);
     const cap = total > OVERVIEW_INPUT_MAX_CHARS ? Math.floor(OVERVIEW_INPUT_MAX_CHARS / parts.length) : Infinity;
@@ -651,6 +664,7 @@ export class SynthesizerAgent {
           new HumanMessage({
             content:
               `${historyBlock ? historyBlock + "\n\n" : ""}**Question:** ${userQuery}\n\n` +
+              (registry ? `**Registry (authoritative list of the communities in the knowledge base):** ${registry}\n\n` : "") +
               `**Each community's part of the answer (${parts.length}), shown to the reader after your opening:**\n\n${body}` +
               (noData.length ? `\n\n**Communities in scope with no information in the knowledge base:** ${noData.join("; ")}.` : "") +
               `\n\nWrite only the opening, following your instructions exactly. Respond in ${language}.`,
@@ -724,9 +738,34 @@ export class SynthesizerAgent {
 export default SynthesizerAgent;
 
 /** "Label (id)" when a label exists, else the id. */
-function displayName(id: string, labels: Record<string, string>): string {
+/**
+ * A community's name for headings: the registry label's first part
+ * ("บ้านปูคาใต้ (หมู่ 6)" from "บ้านปูคาใต้ (หมู่ 6), ต.X, อ.Y, จ.Z"),
+ * else a readable form of the internal id ("หมู่-6_village6" -> "หมู่ 6").
+ */
+export function displayName(id: string, labels: Record<string, string>): string {
   const label = labels[id];
-  return label && label !== id ? `${label} (${id})` : id;
+  if (label && label !== id) return label.split(",")[0].trim();
+  const moo = /(?:หมู่|moo)\D{0,3}(\d+)/i.exec(id);
+  if (moo) return `หมู่ ${parseInt(moo[1], 10)}`;
+  return id.replace(/[_-]+/g, " ").trim() || id;
+}
+
+/** All registry communities, with their locations, for the opening. */
+function registryFacts(labels: Record<string, string>): string {
+  const all = Object.values(labels).filter(Boolean);
+  return all.length ? `${all.length} communities: ${all.join("; ")}.` : "";
+}
+
+const NO_INFO = "NO_RELEVANT_INFORMATION";
+function isNoInfo(text: string): boolean {
+  return text.replace(/[\s*_`.]/g, "").toUpperCase() === NO_INFO.replace(/_/g, "") || text.trim() === NO_INFO;
+}
+
+function noInfoAnswer(thai: boolean): string {
+  return thai
+    ? "ไม่พบข้อมูลที่เกี่ยวข้องกับคำถามนี้ในฐานความรู้"
+    : "The knowledge base has no information about this question.";
 }
 
 /** Text of a model reply, whether a string or content blocks. */

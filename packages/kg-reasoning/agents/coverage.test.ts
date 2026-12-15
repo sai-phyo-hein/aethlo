@@ -120,7 +120,7 @@ describe("SynthesizerAgent coverage", () => {
                 return { content: user.includes("v1") ? "v1 part." : "v3 part." };
             }
             // The opening sees every part and the community with no data.
-            expect(user).toContain("Village Four (v4)");
+            expect(user).toContain("Village Four");
             return { content: "Opening." };
         });
 
@@ -130,8 +130,8 @@ describe("SynthesizerAgent coverage", () => {
             communityIds: ["v1", "v2", "v3", "v4"],
             labels: { v1: "Village One", v2: "Village Two", v3: "Village Three", v4: "Village Four" },
         });
-        expect(res.answer).toContain("### Village Two (v2)");
-        expect(res.answer).toContain("Village Four (v4)");
+        expect(res.answer).toContain("### Village Two");
+        expect(res.answer).toContain("Village Four");
         // v2's part was tried twice (retry), then passed on as an excerpt.
         expect(seen.filter((s) => s.startsWith("You are one of several agents")).length).toBe(4);
     }, 15000);

@@ -293,7 +293,7 @@ Respond ONLY with a JSON object in this exact format — no prose, no explanatio
  * straight to the synthesizer; "full" runs the orchestrator/workers/
  * aggregator graph pipeline. See multi-agent-workflow.ts.
  */
-const ROUTE_RULES = `## Routing: "fast" or "full"
+const ROUTE_RULES = `## Routing: "fast", "full" or "registry"
 
 The system has two retrieval routes:
 - "fast": search the source documents and answer directly from the best-matching passages. Takes a few seconds.
@@ -305,7 +305,9 @@ Choose "full" ONLY if the question clearly needs at least one of these:
 - An aggregate across the whole dataset (counts or totals over many records, "all the ... in every village")
 - An exhaustive list where missing items would make the answer wrong
 
-Otherwise choose "fast". Typical "fast" questions: what/who/where/when about one thing, a description of one village or one project, a single fact or number, a definition, "tell me about ...", "what problems does village X have", greetings, or questions about what the system can do.`;
+Otherwise choose "fast". Typical "fast" questions: what/who/where/when about one thing, a description of one village or one project, a single fact or number, a definition, "tell me about ...", "what problems does village X have", greetings, or questions about what the system can do.
+
+Choose "registry" (before anything else) when the question is ONLY about the set of communities the system has data on: how many villages/communities there are ("in the kg", "in the data", "ในระบบ"), listing or naming them, their moo numbers, or which sub-district/district/province they are in. "registry" answers from the list of communities alone, without reading any village's documents. Do NOT choose it when the question asks about anything happening in the villages (problems, groups, resources, people, projects), even if it also asks to list villages: "which villages have water problems" is "full".`;
 
 /**
  * Place extraction rules shared by both routing prompts. The caller
@@ -348,7 +350,7 @@ ${PLACES_RULES}
 
 Return ONLY a JSON object, no prose, no markdown fence:
 
-{"expanded_query": "<expanded question>", "route": "fast"|"full", "places": ["<place>", ...]}`;
+{"expanded_query": "<expanded question>", "route": "fast"|"full"|"registry", "places": ["<place>", ...]}`;
 
 /**
  * Appended to CLASSIFY_AND_EXPAND_SYSTEM_PROMPT (follow-up turns) so the
@@ -372,4 +374,4 @@ Include places the current question refers to through the previous turn (e.g. "w
 
 Return ONLY a JSON object with this exact structure, no prose, no markdown fence:
 
-{"expanded_query": "<the expanded current question>", "reasoning": "<1-2 sentences>", "is_followup": true|false, "needs_clarification": false, "clarification_question": "", "route": "fast"|"full", "places": ["<place>", ...]}`;
+{"expanded_query": "<the expanded current question>", "reasoning": "<1-2 sentences>", "is_followup": true|false, "needs_clarification": false, "clarification_question": "", "route": "fast"|"full"|"registry", "places": ["<place>", ...]}`;

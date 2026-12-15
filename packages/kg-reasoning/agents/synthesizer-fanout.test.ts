@@ -44,12 +44,12 @@ describe("multi-community answers fan out per community", () => {
     expect(r.answer.startsWith("Water is the shared problem.")).toBe(true);
     expect(r.answer).toContain("## Details by community");
     for (const n of [1, 2, 3, 4, 5]) {
-      expect(r.answer).toContain(`### Village ${n} (c${n})`);
-      expect(r.answer).toContain(`a long and detailed account for Village ${n} (c${n}).`);
+      expect(r.answer).toContain(`### Village ${n}\n`);
+      expect(r.answer).toContain(`a long and detailed account for Village ${n}.`);
     }
     // The agent's own repeated heading is dropped, not doubled.
-    expect(r.answer.match(/### Village 1 \(c1\)/g)).toHaveLength(1);
-    expect(r.answer).toContain("Village 6 (c6)"); // in scope, no data: said once
+    expect(r.answer.match(/### Village 1\n/g)).toHaveLength(1);
+    expect(r.answer).toContain("No information was found in the knowledge base for: Village 6"); // in scope, no data: said once
     expect(progress[0]).toBe("communities:0/5");
     expect(progress).toContain("communities:5/5");
     expect(progress.at(-1)).toBe("overview:5/5");
@@ -62,7 +62,30 @@ describe("multi-community answers fan out per community", () => {
       labels: { c1: "Village 1", c2: "Village 2", c3: "Village 3" },
     });
     expect(r.answer).toContain("## รายละเอียดแต่ละชุมชน");
-    expect(r.answer).toContain("### Village 2 (c2)");
+    expect(r.answer).toContain("### Village 2\n");
     expect(r.answer).toContain("(Excerpt of retrieved content)");
+  });
+
+  it("drops villages with nothing relevant, names villages readably and gives the opening the registry", async () => {
+    const calls: string[] = [];
+    const agent = new SynthesizerAgent("openai", "fake");
+    agent.llm = {
+      invoke: async (msgs: { content: string }[]) => {
+        const human = String(msgs[1].content);
+        calls.push(human);
+        if (String(msgs[0].content).includes("You write the OPENING")) return { content: "Opening." };
+        return { content: human.includes("**Community:** หมู่ 2") ? "NO_RELEVANT_INFORMATION" : "Has a water committee." };
+      },
+    } as never;
+    const r = await agent.synthesizeAnswer("Which villages have water committees?", aggregatedFile(["หมู่-1_village1", "หมู่-2_village2", "c3"]), [], {
+      communityIds: [],
+      labels: { c3: "บ้านปูคาใต้ (หมู่ 6), ต.แม่ปูคา, อ.สันกำแพง, จ.เชียงใหม่", other: "บ้านป่าสักน้อย (หมู่ 3), ต.แม่ปูคา" },
+    });
+    expect(r.answer).toContain("### หมู่ 1\n");
+    expect(r.answer).toContain("### บ้านปูคาใต้ (หมู่ 6)\n");
+    expect(r.answer).not.toContain("### หมู่ 2");
+    expect(r.answer).toContain("No information was found in the knowledge base for: หมู่ 2");
+    const opening = calls.find((c) => c.includes("Registry (authoritative"))!;
+    expect(opening).toContain("2 communities: บ้านปูคาใต้ (หมู่ 6), ต.แม่ปูคา, อ.สันกำแพง, จ.เชียงใหม่; บ้านป่าสักน้อย (หมู่ 3)");
   });
 });

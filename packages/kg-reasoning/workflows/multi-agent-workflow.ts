@@ -18,7 +18,8 @@ import {
     getCommunityMetadataCached,
 } from "../agents/preprocessor";
 import { aggregateResults, writeEvidenceOnlyFile } from "../agents/aggregator";
-import { toCommunityLocations, knownPlacesSummary } from "../agents/location-resolver";
+import { toCommunityLocations, knownPlacesSummary, type CommunityLocation } from "../agents/location-resolver";
+import { answerFromRegistry } from "../agents/registry-answer";
 import { setMarkdownManager } from "../agents/tools/markdown-tools";
 import { uploadAggregatedFile, fetchAggregatedFile } from "../agents/tools/aggregator-store";
 import { getReasoningLLM } from "../utils/model-setup";
@@ -167,8 +168,12 @@ interface ClassifyAndExpandResult {
     needsClarification?: boolean;
     /** The clarifying question to surface to the user when needsClarification is true. */
     clarificationQuestion?: string;
-    /** "fast" = answer from evidence passages; "full" = graph pipeline. */
-    route: RetrievalRoute;
+    /**
+     * "fast" = answer from evidence passages; "full" = graph pipeline;
+     * "registry" = a question about the set of communities itself, answered
+     * from metadata_registry (see agents/registry-answer.ts).
+     */
+    route: RetrievalRoute | "registry";
     /** Registry place names the question refers to (router's normalization). */
     places: string[];
 }
@@ -179,7 +184,8 @@ function fastPathEnabled(): boolean {
     return !["off", "false", "0", "no"].includes(v);
 }
 
-function parseRoute(v: unknown): RetrievalRoute {
+function parseRoute(v: unknown): RetrievalRoute | "registry" {
+    if (v === "registry") return "registry";
     return v === "fast" && fastPathEnabled() ? "fast" : "full";
 }
 
@@ -1058,9 +1064,9 @@ export async function synthesizerNode(
             state.userQuery,
             state.aggregatedFilepath,
             resolvedChatHistory,
-            coverageIds.length >= 2
-                ? { communityIds: coverageIds, labels: state.preprocessor_community_labels || {} }
-                : undefined,
+            // Labels always: the answer names villages readably, and the
+            // opening gets the registry list.
+            { communityIds: coverageIds.length >= 2 ? coverageIds : [], labels: state.preprocessor_community_labels || {} },
             // Several communities: one agent per community, then the opening.
             async (p) => {
                 await streamCallback?.({
@@ -1235,8 +1241,10 @@ export async function runMultiAgentWorkflow(params: {
     // Cached per warm container (see getCommunityMetadataCached), so this
     // is normally free; the preprocessor reuses the same cached records.
     let knownPlaces = "";
+    let registryLocations: CommunityLocation[] = [];
     try {
-        knownPlaces = knownPlacesSummary(toCommunityLocations(await getCommunityMetadataCached()));
+        registryLocations = toCommunityLocations(await getCommunityMetadataCached());
+        knownPlaces = knownPlacesSummary(registryLocations);
     } catch (e) {
         console.warn(`[Workflow] Could not load community metadata for routing: ${e}`);
     }
@@ -1273,6 +1281,43 @@ export async function runMultiAgentWorkflow(params: {
 
         console.log(`[Workflow] Clarification route — skipping pipeline. Question: "${classifyResult.clarificationQuestion}"`);
         return state;
+    }
+
+    // ---- Registry path: a question about the set of communities itself
+    // ("how many villages are in the kg?"). Answered from metadata_registry,
+    // the authoritative list, instead of asking every village (which gives
+    // partial, disagreeing counts). Not in Plan mode, which always runs the
+    // full pipeline. ----
+    if (classifyResult.route === "registry" && registryLocations.length && !params.forceFullRoute) {
+        await params.streamCallback?.({
+            type: "node_complete",
+            node: "classify",
+            message: "Question about the communities themselves — answering from the registry",
+            details: { outcome: "registry" },
+        });
+        await stopPoint();
+        await params.streamCallback?.({ type: "node_start", node: "synthesizer", message: "Reading the community registry..." });
+        const question =
+            classifyResult.isFollowupQuery && classifyResult.expandedQuery
+                ? `${params.userQuery}\n(Resolved from the conversation: ${classifyResult.expandedQuery})`
+                : params.userQuery;
+        const answer = await answerFromRegistry({
+            question,
+            locations: registryLocations,
+            llmProvider,
+            llmModel: state.llmModelSynthesizer,
+        });
+        await params.streamCallback?.({ type: "node_complete", node: "synthesizer", message: "Answered from the registry", details: { quality: "good" } });
+        console.log(`[Workflow] Registry route — answered from ${registryLocations.length} registry records`);
+        return {
+            ...state,
+            finalAnswer: answer,
+            synthesisQuality: "good",
+            retrievalRoute: "registry",
+            currentStep: "complete",
+            status: "success",
+            completedAt: new Date().toISOString(),
+        };
     }
 
     // ---- Skip-retrieval path: follow-up question AND a reusable

@@ -182,7 +182,7 @@ export interface MultiAgentState {
     // straight to the synthesizer, "full" = orchestrator/workers/aggregator
     // graph pipeline, "reuse" = follow-up answered from the previous turn's
     // content, "clarify" = asked the user a clarifying question instead.
-    retrievalRoute: "fast" | "full" | "reuse" | "clarify";
+    retrievalRoute: "fast" | "full" | "reuse" | "clarify" | "registry";
     // How the preprocessor resolved community_ids (location string match,
     // no place named, LLM fallback) — for logging/debug metadata.
     preprocessor_community_resolution: string;
