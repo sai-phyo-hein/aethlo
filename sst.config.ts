@@ -74,7 +74,7 @@ export default $config({
         LEAD_MODEL: "openai/gpt-4.1",
         LEAD_WORKER_MODEL: "openai/gpt-4.1-mini",
         // Builds the action plan in Plan mode (packages/kg-reasoning/agents/planner.ts).
-        PLANNER_MODEL: "openai/gpt-4.1",
+        PLANNER_MODEL: "openai/gpt-4.1-mini",
         OPENAI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
         EVIDENCE_EMBEDDING_MODEL: "openai/text-embedding-3-large",
         SOURCE_DOC_BUCKET: "cmu-ci-documents",
