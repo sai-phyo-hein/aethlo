@@ -1,6 +1,9 @@
 .app-container {
   height: 100vh;
   height: 100dvh;
+  /* The visible screen height, above any on-screen keyboard (see
+     lib/keyboard-viewport.ts). */
+  height: var(--app-height, 100dvh);
   display: flex;
   flex-direction: column;
   transition: background-color 0.3s ease;

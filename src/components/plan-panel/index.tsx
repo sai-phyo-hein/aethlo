@@ -144,7 +144,8 @@ export const PlanPanel = () => {
     setDragging(true);
     let h = sheetHeight;
     const onMove = (ev: PointerEvent) => {
-      h = ((window.innerHeight - ev.clientY) / window.innerHeight) * 100;
+      const screenH = window.visualViewport?.height ?? window.innerHeight;
+      h = ((screenH - ev.clientY) / screenH) * 100;
       setSheetHeight(Math.min(SHEET_MAX, Math.max(SHEET_CLOSE - 8, h)));
     };
     const onUp = () => {
@@ -316,9 +317,15 @@ export const PlanPanel = () => {
           aria-label={t("plan.panelTitle")}
           role="dialog"
           aria-modal="true"
-          style={{ height: `${sheetHeight}dvh` }}
-          className={`fixed inset-x-0 bottom-0 z-50 flex flex-col rounded-t-2xl border-t border-zinc-200 bg-white pb-[env(safe-area-inset-bottom)] shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 ${
-            dragging ? "" : "transition-[height] duration-200"
+          // Sized from the visible screen height (--app-height, which shrinks
+          // when the keyboard opens) and placed from the top, so the sheet
+          // ends at the keyboard while a field in it is being typed into.
+          style={{
+            top: `calc(var(--app-height, 100dvh) * ${(100 - sheetHeight) / 100})`,
+            height: `calc(var(--app-height, 100dvh) * ${sheetHeight / 100})`,
+          }}
+          className={`fixed inset-x-0 z-50 flex flex-col rounded-t-2xl border-t border-zinc-200 bg-white pb-[env(safe-area-inset-bottom)] shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 ${
+            dragging ? "" : "transition-[height,top] duration-200"
           }`}
         >
           <div

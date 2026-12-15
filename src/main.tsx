@@ -7,6 +7,10 @@ import "./i18n";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import { AuthGate } from "./components/sign-in/auth-gate";
 import { useChatStore } from "./store/useChatStore";
+import { followKeyboard } from "./lib/keyboard-viewport";
+
+// Phones: keep the chat input above the on-screen keyboard.
+followKeyboard();
 
 // The Cognito user pool made from the CLI (manual.md). Set both in .env.local
 // (and in the Amplify Hosting environment variables for builds).
