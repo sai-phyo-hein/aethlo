@@ -1,8 +1,9 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, QueryCommand, BatchWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, QueryCommand, BatchWriteCommand, UpdateCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getCaller } from "./auth";
 import { planFromClient } from "./agents/plan-schema";
+import { isSentinelChatTime, stopMarkerChatTime } from "./workflows/stop";
 
 // Read API for the ChatMessages log. Non-streaming (buffered Function URL),
 // unlike the streaming ChatHandler. SST externalizes @aws-sdk/*, so the Lambda
@@ -23,8 +24,9 @@ const s3 = new S3Client(process.env.AWS_REGION ? { region: process.env.AWS_REGIO
 // only to recognize and exclude it.
 const DIGEST_CHAT_TIME = "0000_digest";
 
+/** The digest row and stop markers ("0000_..."): bookkeeping, never turns. */
 function isDigestRow(row: { chatTime?: unknown }): boolean {
-    return row.chatTime === DIGEST_CHAT_TIME;
+    return isSentinelChatTime(row.chatTime);
 }
 
 interface FunctionUrlEvent {
@@ -273,6 +275,35 @@ export const handler = async (event: FunctionUrlEvent) => {
             }
         }
 
+        if (action === "stop") {
+            // The user pressed Stop: leave a marker that the ChatHandler
+            // checks between steps, so the run halts after the step in
+            // progress (see workflows/stop.ts). A first message's session has
+            // no rows yet, so a session with no turns is fine too.
+            const sid = body.chatSessionId;
+            const rid = body.requestId;
+            if (typeof sid !== "string" || typeof rid !== "string" || !sid || !rid || rid.length > 200) {
+                return json(400, { error: "chatSessionId and requestId required" });
+            }
+            const rows = await querySessionKeys(tableName, sid);
+            if (rows.some((r) => !isDigestRow(r)) && !ownedBy(rows, caller.userId)) {
+                return json(404, { error: "Session not found" });
+            }
+            await ddb.send(
+                new PutCommand({
+                    TableName: tableName,
+                    Item: {
+                        chatSessionId: sid,
+                        chatTime: stopMarkerChatTime(rid),
+                        // For a TTL on the table, if one is set up; the
+                        // ChatHandler deletes the marker once it sees it.
+                        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+                    },
+                })
+            );
+            return json(200, { ok: true });
+        }
+
         if (action === "savePlan") {
             // The user edited the plan by hand in the plan panel: store it on
             // the turn that holds the session's current plan, so it comes
@@ -280,7 +311,7 @@ export const handler = async (event: FunctionUrlEvent) => {
             // turn revises this version.
             const sid = body.chatSessionId;
             const ct = body.chatTime;
-            if (typeof sid !== "string" || typeof ct !== "string" || !sid || !ct || ct === DIGEST_CHAT_TIME) {
+            if (typeof sid !== "string" || typeof ct !== "string" || !sid || !ct || isSentinelChatTime(ct)) {
                 return json(400, { error: "chatSessionId and chatTime required" });
             }
             const plan = planFromClient(body.plan);

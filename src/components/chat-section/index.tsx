@@ -4,7 +4,7 @@ import { ChatMessage } from "./chat-message";
 import { ChatInput, type ChatInputPrefill } from "./chat-input";
 import { StarterCards, type StarterPick } from "./starter-cards";
 import { useChatStore, type Message } from "@/store/useChatStore";
-import { callLambdaChatHandler } from "@/services/lambda-chat";
+import { callLambdaChatHandler, stopChat } from "@/services/lambda-chat";
 import { EvidenceDialog } from "@/components/evidence-section";
 import { PlanReopenButton } from "./plan-reopen-button";
 
@@ -31,6 +31,8 @@ export const ChatInterface = () => {
   const setPlanStatus = useChatStore((s) => s.setPlanStatus);
 
   const currentAssistantMessageId = useRef<string | null>(null);
+  // The turn in flight, for the Stop button.
+  const runRef = useRef<{ ctrl: AbortController; requestId: string; sessionId: string; messageId: string } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [prefill, setPrefill] = useState<ChatInputPrefill | null>(null);
 
@@ -84,6 +86,10 @@ export const ChatInterface = () => {
     };
     setMessages((prev) => [...prev, assistantMessage]);
 
+    const ctrl = new AbortController();
+    const run = { ctrl, requestId: assistantMessageId, sessionId, messageId: assistantMessageId };
+    runRef.current = run;
+
     try {
       await callLambdaChatHandler(
         {
@@ -104,6 +110,7 @@ export const ChatInterface = () => {
             if (chunk.type === "plan_start") setPlanStatus("drafting");
             else if (chunk.type === "plan_error") setPlanStatus("error");
             else {
+              if (ctrl.signal.aborted) return;
               setPlan(chunk.plan, chunk.chatTime);
               // The response chunk already renamed the message to chatTime.
               setMessages((prev) =>
@@ -191,6 +198,8 @@ export const ChatInterface = () => {
                   return msg;
 
                 case "response":
+                  // Later chunks (plan) and Stop find the message by its new id.
+                  if (chunk.chatTime) run.messageId = chunk.chatTime;
                   return {
                     ...msg,
                     // Adopt the backend's chatTime as this message's stable id
@@ -214,7 +223,8 @@ export const ChatInterface = () => {
               }
             })
           );
-        }
+        },
+        ctrl.signal
       );
 
     } catch (error) {
@@ -222,14 +232,46 @@ export const ChatInterface = () => {
       setChatProcessing(false);
       currentAssistantMessageId.current = null;
     } finally {
+      if (runRef.current === run) runRef.current = null;
       setChatProcessing(false);
-      // Stream ended (or failed) mid-draft: the plan never came.
-      if (stillOnSession() && useChatStore.getState().planStatus === "drafting") setPlanStatus("error");
+      // Stream ended (or failed) mid-draft: the plan never came. A stop is
+      // not a failure: handleStop already put the panel back.
+      if (!ctrl.signal.aborted && stillOnSession() && useChatStore.getState().planStatus === "drafting") setPlanStatus("error");
       // The backend persists the turn at the end of the stream; refetch so the
       // new/updated session appears in the sidebar. DynamoDB reads are
       // eventually consistent, so it may take ~1s to show up.
       refreshSessions();
     }
+  };
+
+  /**
+   * Stop: drop the stream now, and ask the backend to halt after the step in
+   * progress (it then does not store the turn). The steps still running are
+   * marked stopped, and any answer that already arrived stays.
+   */
+  const handleStop = () => {
+    const run = runRef.current;
+    if (!run) return;
+    runRef.current = null;
+    run.ctrl.abort();
+    void stopChat(run.sessionId, run.requestId);
+    const processing = t("chat.processing");
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === run.messageId
+          ? {
+              ...m,
+              stopped: true,
+              content: !m.content || m.content === processing ? t("chat.stoppedBody") : m.content,
+              thinkingSteps: (m.thinkingSteps || []).map((s) => (s.status === "running" ? { ...s, status: "stopped" as const } : s)),
+            }
+          : m
+      )
+    );
+    if (useChatStore.getState().currentSessionId === run.sessionId && useChatStore.getState().planStatus === "drafting") {
+      setPlanStatus("idle");
+    }
+    setChatProcessing(false);
   };
 
   const handleStarterPick = (pick: StarterPick) => {
@@ -264,7 +306,7 @@ export const ChatInterface = () => {
       <div className="border-t px-3 py-3 sm:px-4 sm:py-4 border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
         <div className="max-w-4xl mx-auto">
           <PlanReopenButton />
-          <ChatInput onSend={handleSendMessage} disabled={chatProcessing} prefill={prefill} />
+          <ChatInput onSend={handleSendMessage} onStop={handleStop} disabled={chatProcessing} prefill={prefill} />
         </div>
       </div>
 

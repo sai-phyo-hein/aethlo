@@ -22,6 +22,7 @@ import { toCommunityLocations, knownPlacesSummary } from "../agents/location-res
 import { setMarkdownManager } from "../agents/tools/markdown-tools";
 import { uploadAggregatedFile, fetchAggregatedFile } from "../agents/tools/aggregator-store";
 import { getReasoningLLM } from "../utils/model-setup";
+import { StopRequestedError } from "./stop";
 import {
     CLASSIFY_AND_EXPAND_SYSTEM_PROMPT,
     CLASSIFY_ROUTE_ADDENDUM,
@@ -1178,7 +1179,16 @@ export async function runMultiAgentWorkflow(params: {
      * this workflow (see index.ts) gets the full graph evidence to plan from.
      */
     forceFullRoute?: boolean;
+    /**
+     * Resolves true once the user pressed Stop (see workflows/stop.ts). Checked
+     * before each step; a stop throws StopRequestedError out of the workflow.
+     */
+    shouldStop?: () => Promise<boolean>;
 }): Promise<MultiAgentState> {
+    const stopPoint = async () => {
+        if (await params.shouldStop?.()) throw new StopRequestedError();
+    };
+
     if (params.requestId) {
         console.log(`Request ID: ${params.requestId}\nUserQuery: ${params.userQuery}\nChatSessionId: ${params.chatSessionId}\nChatTime: ${params.chatTime}\n`);
     } else {
@@ -1219,6 +1229,7 @@ export async function runMultiAgentWorkflow(params: {
         console.warn(`[Workflow] Could not load community metadata for routing: ${e}`);
     }
 
+    await stopPoint();
     const classifyResult = await classifyAndExpandNode(
         params.userQuery,
         params.previousTurns || [],
@@ -1300,6 +1311,7 @@ export async function runMultiAgentWorkflow(params: {
                 currentStep: "skipped_retrieval",
             };
 
+            await stopPoint();
             state = await synthesizerNode(state, params.streamCallback, params.chatHistoryPromise);
 
             console.log(`📊 WORKFLOW SUMMARY (skipped retrieval — follow-up)\nStatus: ${state.status}\nReused content from: ${classifyResult.reusableAggregatedS3Path}`);
@@ -1345,6 +1357,7 @@ export async function runMultiAgentWorkflow(params: {
             details: { outcome: "fast" },
         });
 
+        await stopPoint();
         state = await preprocessorNode(
             state,
             params.streamCallback,
@@ -1382,6 +1395,7 @@ export async function runMultiAgentWorkflow(params: {
                           })
                         : Promise.resolve(null);
 
+                await stopPoint();
                 state = await synthesizerNode(state, params.streamCallback, params.chatHistoryPromise);
                 const s3Key = await uploadPromise;
                 if (s3Key) state = { ...state, aggregatedS3Path: s3Key };
@@ -1409,6 +1423,7 @@ export async function runMultiAgentWorkflow(params: {
     // existed) so preprocessor.ts skips its own redundant expansion call.
     state = { ...state, retrievalRoute: "full" };
     if (!preprocessorDone) {
+        await stopPoint();
         state = await preprocessorNode(
             state,
             params.streamCallback,
@@ -1418,6 +1433,7 @@ export async function runMultiAgentWorkflow(params: {
     }
 
     // Execute orchestrator
+    await stopPoint();
     state = await orchestratorNode(state, params.streamCallback);
 
     // Check if we should continue
@@ -1440,6 +1456,7 @@ export async function runMultiAgentWorkflow(params: {
 
     // Execute workers if needed
     if (nextNode === "workers") {
+        await stopPoint();
         state = await workersNode(state, params.streamCallback);
         nextNode = shouldContinueAfterWorkers(state);
 
@@ -1455,6 +1472,7 @@ export async function runMultiAgentWorkflow(params: {
     // markdown files and produce a clean no-results state for the
     // synthesizer to report correctly.
     if (nextNode === "aggregator") {
+        await stopPoint();
         state = await aggregatorNode(state, params.streamCallback);
         nextNode = shouldContinueAfterAggregator(state);
 
@@ -1465,6 +1483,7 @@ export async function runMultiAgentWorkflow(params: {
 
     // Execute synthesizer
     if (nextNode === "synthesizer") {
+        await stopPoint();
         state = await synthesizerNode(state, params.streamCallback, params.chatHistoryPromise);
     }
 

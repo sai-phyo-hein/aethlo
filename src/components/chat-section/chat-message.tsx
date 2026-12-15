@@ -1,7 +1,7 @@
 import { Message, ThinkingStep } from "./index";
 import { MessageFloatingToolbar } from "./message-floating-toolbar";
 import { NODE_EMOJI, getCookingLabel, getCookingMessage, getCookingSummary } from "./cooking-thinking";
-import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, ClipboardList } from "lucide-react";
+import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, ClipboardList, CircleStop } from "lucide-react";
 import { useChatStore } from "@/store/useChatStore";
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
@@ -27,6 +27,8 @@ const ThinkingStepItem = ({ step }: { step: ThinkingStep }) => {
         return <CheckCircle2 className="h-3 w-3 text-green-600 dark:text-green-400" />;
       case 'error':
         return <XCircle className="h-3 w-3 text-red-600 dark:text-red-400" />;
+      case 'stopped':
+        return <CircleStop className="h-3 w-3 text-zinc-400" />;
       case 'running':
       default:
         return <Loader2 className="h-3 w-3 text-blue-600 dark:text-blue-400 animate-spin" />;
@@ -169,6 +171,12 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
           {message.mode === "plan" && (
             <span className="rounded-full bg-amber-100 px-1.5 py-px text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
               {t("mode.plan")}
+            </span>
+          )}
+          {message.stopped && (
+            <span className="flex items-center gap-1 rounded-full bg-zinc-100 px-1.5 py-px text-[10px] font-medium text-zinc-600 dark:bg-zinc-700/60 dark:text-zinc-300">
+              <CircleStop className="h-2.5 w-2.5" />
+              {t("chat.stopped")}
             </span>
           )}
           {message.mode === "edit" && (

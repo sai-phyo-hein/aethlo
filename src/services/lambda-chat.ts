@@ -165,9 +165,31 @@ export const fetchEvidence = async (
   return typeof data?.content === "string" ? data.content : "";
 };
 
+/**
+ * Stop a running turn: the ChatHistory Lambda leaves a marker that the
+ * ChatHandler checks between steps, so the backend halts after the step in
+ * progress and does not store the turn. Best effort: never throws.
+ */
+export const stopChat = async (chatSessionId: string, requestId: string): Promise<void> => {
+  try {
+    await fetch(LAMBDA_URLS.chatHistory, {
+      method: "POST",
+      headers: await authHeaders(),
+      body: JSON.stringify({ action: "stop", chatSessionId, requestId }),
+    });
+  } catch (e) {
+    console.warn("stopChat failed:", e);
+  }
+};
+
+/**
+ * Stream one turn. Aborting `signal` (the Stop button) drops the stream at
+ * once and resolves; call stopChat as well to halt the backend.
+ */
 export const callLambdaChatHandler = async (
   request: ChatRequest,
-  onChunk?: (data: any) => void
+  onChunk?: (data: any) => void,
+  signal?: AbortSignal
 ): Promise<void> => {
   const functionUrl = LAMBDA_URLS.kgReasoningHandler;
 
@@ -177,8 +199,10 @@ export const callLambdaChatHandler = async (
       method: "POST",
       headers: await authHeaders(),
       body: JSON.stringify(request),
+      signal,
     });
   } catch (err) {
+    if (signal?.aborted) return;
     console.error("FETCH FAILED (network/CORS):", err);
     throw err;
   }
@@ -198,7 +222,7 @@ export const callLambdaChatHandler = async (
     try {
       ({ done, value } = await reader.read());
     } catch (err) {
-      console.error("6. reader.read() threw:", err);
+      if (!signal?.aborted) console.error("6. reader.read() threw:", err);
       break;
     }
 

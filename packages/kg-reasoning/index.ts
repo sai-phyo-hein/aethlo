@@ -1,12 +1,13 @@
 import { Context } from "aws-lambda";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, PutCommand, QueryCommand, GetCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { randomUUID } from "node:crypto";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { runMultiAgentWorkflow } from "./workflows/multi-agent-workflow";
 import { resetInvocationCache, getReasoningLLM } from "./utils/model-setup";
 import type { ChatTurn, PreviousTurnContext } from "./workflows/state";
 import { getCaller } from "./auth";
+import { StopRequestedError, isSentinelChatTime, stopMarkerChatTime } from "./workflows/stop";
 import { generatePlan, editPlan, parseStoredPlan, planFromClient, type CommunityPlan } from "./agents/planner";
 
 
@@ -155,7 +156,7 @@ async function fetchClassifyLookback(chatSessionId: string): Promise<RawChatRow[
                 Limit: CLASSIFY_LOOKBACK_TURN_COUNT + 1, // +1 in case the digest row also matches
             })
         );
-        return ((res.Items ?? []) as RawChatRow[]).filter((r) => r.chatTime !== DIGEST_CHAT_TIME);
+        return ((res.Items ?? []) as RawChatRow[]).filter((r) => !isSentinelChatTime(r.chatTime));
     } catch (e) {
         console.error("[ChatHistory] Failed to fetch classify lookback rows:", e);
         return []; // Non-fatal — classify step will just treat this as no-history / not-a-followup
@@ -226,7 +227,7 @@ async function fetchChatContext(chatSessionId: string): Promise<ChatTurn[]> {
     // for natural reading order.
     const digestRow = rows.find((r) => r.chatTime === DIGEST_CHAT_TIME);
     const realRows = rows
-        .filter((r) => r.chatTime !== DIGEST_CHAT_TIME)
+        .filter((r) => !isSentinelChatTime(r.chatTime))
         .sort((a, b) => a.chatTime.localeCompare(b.chatTime));
 
     if (realRows.length <= VERBATIM_TURN_COUNT) {
@@ -324,6 +325,7 @@ async function runPlanEdit(p: {
     llmProvider: string;
     llmModel: string;
     pad: string;
+    shouldStop: () => Promise<boolean>;
 }): Promise<void> {
     const { responseStream, requestId, chatTime, pad } = p;
     const write = (o: Record<string, unknown>, padded = false) =>
@@ -343,6 +345,10 @@ async function runPlanEdit(p: {
         llmProvider: p.llmProvider,
         llmModel: p.llmModel,
     });
+    if (await p.shouldStop()) {
+        write({ type: "stopped" });
+        return; // stopped: the edit is dropped and not stored
+    }
     const thai = /[\u0E00-\u0E7F]/.test(p.userMessage);
     const answer = result
         ? result.reply || (thai ? `อัปเดตแผนแล้ว (v${result.plan.version})` : `Updated the plan (v${result.plan.version}).`)
@@ -369,6 +375,31 @@ function noPlanToEdit(userMessage: string): string {
         : "There is no plan to edit yet. Switch to Plan mode to build one first.";
 }
 
+/**
+ * Whether the user pressed Stop on this request: the ChatHistory Lambda's
+ * "stop" action leaves a marker row (see workflows/stop.ts). Once seen, the
+ * answer is remembered and the marker removed.
+ */
+function stopChecker(chatSessionId: string, requestId?: string): () => Promise<boolean> {
+    const tableName = process.env.CHAT_TABLE_NAME;
+    if (!tableName || !requestId) return async () => false;
+    const key = { chatSessionId, chatTime: stopMarkerChatTime(requestId) };
+    let stopped = false;
+    return async () => {
+        if (stopped) return true;
+        try {
+            const res = await ddbDocClient.send(new GetCommand({ TableName: tableName, Key: key, ConsistentRead: true }));
+            if (res.Item) {
+                stopped = true;
+                await ddbDocClient.send(new DeleteCommand({ TableName: tableName, Key: key })).catch(() => undefined);
+            }
+        } catch (e) {
+            console.warn("[Stop] Could not check the stop marker:", e);
+        }
+        return stopped;
+    };
+}
+
 // @ts-ignore - awslambda is provided by the AWS runtime
 export const handler = awslambda.streamifyResponse(
     async (event: CallerEvent, responseStream: HttpResponseStream, _context: Context) => {
@@ -388,7 +419,9 @@ export const handler = awslambda.streamifyResponse(
             ? JSON.parse(Buffer.from(event.body, "base64").toString("utf-8"))
             : typeof event.body === "string" ? JSON.parse(event.body) : event.body;
 
-        const requestId = body?.request_id || undefined;
+        // The browser sends requestId (older callers request_id); it names the
+        // stop marker when the user presses Stop.
+        const requestId = body?.requestId || body?.request_id || undefined;
         const userMessage = body?.message || "Hello";
         // Ask (default) answers step by step. Plan runs the full pipeline
         // (never the fast path) and then the planner, which builds a costed,
@@ -443,6 +476,10 @@ export const handler = awslambda.streamifyResponse(
             return;
         }
         const chatHistoryPromise = fetchChatContext(chatSessionId);
+        const shouldStop = stopChecker(chatSessionId, requestId);
+        const stopPoint = async () => {
+            if (await shouldStop()) throw new StopRequestedError();
+        };
 
         const metadata = {
             statusCode: 200,
@@ -516,6 +553,7 @@ export const handler = awslambda.streamifyResponse(
                     llmProvider,
                     llmModel: process.env.PLAN_EDITOR_MODEL || process.env.PLANNER_MODEL || synthesizerModel,
                     pad,
+                    shouldStop,
                 });
                 return;
             }
@@ -538,6 +576,7 @@ export const handler = awslambda.streamifyResponse(
                 llmModelWorker: workerModel,
                 llmModelSynthesizer: synthesizerModel,
                 forceFullRoute: mode === "plan",
+                shouldStop,
                 streamCallback: async (event) => {
                     // Stream each node event to the client
                     responseStream.write(JSON.stringify({
@@ -618,6 +657,7 @@ export const handler = awslambda.streamifyResponse(
             // question: that is an Ask step, and the plan waits for the reply.
             let plan: CommunityPlan | null = null;
             if (mode === "plan" && finalState.synthesisQuality !== "clarification" && finalState.finalAnswer) {
+                await stopPoint();
                 responseStream.write(JSON.stringify({
                     type: "plan_start",
                     requestId: requestId,
@@ -655,6 +695,8 @@ export const handler = awslambda.streamifyResponse(
             // point IDs), which no longer exists in this architecture. This is
             // the closest equivalent: a literal reference to which source
             // material backed this turn's answer, not just extracted term names.
+            // Stopped while the answer or plan was being written: not stored.
+            await stopPoint();
             await persistChatTurn({
                 chatSessionId,
                 // Owner of the turn: partitions sessions per user (the
@@ -682,6 +724,12 @@ export const handler = awslambda.streamifyResponse(
             });
 
         } catch (error) {
+            if (error instanceof StopRequestedError) {
+                // The browser already let go of the stream; this is for the log.
+                console.log(`[Stop] Request ${requestId} stopped by the user; turn not stored.`);
+                responseStream.write(JSON.stringify({ type: "stopped", requestId }) + "\n");
+                return;
+            }
             responseStream.write(JSON.stringify({ 
                 type: "error", 
                 requestId: requestId, 

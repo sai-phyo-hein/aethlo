@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
-import { Send } from "lucide-react";
+import { Send, Square } from "lucide-react";
 import { LaserBorder } from "@/components/ui/laser-border";
 import { useChatStore } from "@/store/useChatStore";
 import { ModeToggle } from "./mode-toggle";
@@ -19,11 +19,13 @@ export interface ChatInputPrefill {
 
 interface ChatInputProps {
   onSend: (message: string) => void;
+  /** While a turn runs (disabled), the send button becomes Stop. */
+  onStop?: () => void;
   disabled?: boolean;
   prefill?: ChatInputPrefill | null;
 }
 
-export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps) => {
+export const ChatInput = ({ onSend, onStop, disabled = false, prefill }: ChatInputProps) => {
   const { t } = useTranslation();
   const [input, setInput] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -104,14 +106,27 @@ export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps)
           {/* Footer: mode picker on the left, send on the right. */}
           <div className="flex items-center justify-between gap-2 px-2 pb-1.5">
             <ModeToggle disabled={disabled} />
-            <Button
-              onClick={handleSend}
-              disabled={!input.trim() || disabled}
-              className="h-8 w-8 rounded-lg bg-[#4bb09a] hover:bg-[#3d9684] disabled:bg-zinc-600 disabled:opacity-50"
-              size="icon"
-            >
-              <Send className="h-4 w-4 text-white" />
-            </Button>
+            {disabled && onStop ? (
+              <Button
+                onClick={onStop}
+                aria-label={t("chat.stop")}
+                title={t("chat.stop")}
+                className="h-8 w-8 rounded-lg bg-zinc-900 hover:bg-zinc-700 dark:bg-zinc-100 dark:hover:bg-zinc-300"
+                size="icon"
+              >
+                <Square className="h-3.5 w-3.5 fill-current text-white dark:text-zinc-900" />
+              </Button>
+            ) : (
+              <Button
+                onClick={handleSend}
+                aria-label={t("chat.send")}
+                disabled={!input.trim() || disabled}
+                className="h-8 w-8 rounded-lg bg-[#4bb09a] hover:bg-[#3d9684] disabled:bg-zinc-600 disabled:opacity-50"
+                size="icon"
+              >
+                <Send className="h-4 w-4 text-white" />
+              </Button>
+            )}
           </div>
         </div>
       </LaserBorder>

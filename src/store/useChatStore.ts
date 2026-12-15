@@ -15,7 +15,7 @@ export interface ThinkingStep {
   message: string;
   timestamp: Date;
   details?: any;
-  status?: "running" | "complete" | "error";
+  status?: "running" | "complete" | "error" | "stopped";
 }
 
 export interface Message {
@@ -27,6 +27,8 @@ export interface Message {
   thinkingSteps?: ThinkingStep[];
   /** Mode the turn was sent in (absent = ask). */
   mode?: ChatMode;
+  /** The user pressed Stop on this turn (it was not stored). */
+  stopped?: boolean;
   /** Assistant turn that produced a plan: shows a "View plan" link. */
   hasPlan?: boolean;
 }
