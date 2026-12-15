@@ -183,7 +183,26 @@ export default $config({
       ],
     });
 
+    // Intro videos for the sign-in page. Public read, because they play
+    // before anyone signs in, so keep nothing but the videos in it. Upload
+    // intro/aethlo-intro-en.mp4 and intro/aethlo-intro-th.mp4 after deploying
+    // (docs/quickstart.md, "Intro videos") and give the web app
+    // introVideoBaseUrl as VITE_INTRO_VIDEO_BASE_URL. S3 answers Range
+    // requests itself, so the player can stream and seek.
+    const introVideos = new sst.aws.Bucket("IntroVideos", {
+      access: "public",
+      cors: {
+        allowOrigins: ["https://www.aethlo.site", "https://aethlo.site", "http://localhost:5173"],
+        allowMethods: ["GET", "HEAD"],
+        allowHeaders: ["Range"],
+        exposeHeaders: ["Accept-Ranges", "Content-Range", "Content-Length", "ETag"],
+        maxAge: "1 day",
+      },
+    });
+
     return {
+      introVideoBucket: introVideos.name,
+      introVideoBaseUrl: $interpolate`https://${introVideos.name}.s3.${aws.getRegionOutput().name}.amazonaws.com`,
       api: chatFunction.url,
       chatHistory: chatHistoryFunction.url,
       userAdmin: userAdminFunction.url,

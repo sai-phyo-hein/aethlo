@@ -70,3 +70,37 @@ aws sesv2 create-email-identity --email-identity them@example.com --region ap-so
 ```bash
 aws sesv2 list-email-identities --region ap-southeast-1 --profile default-aethlo
 ```
+
+## Intro videos (public S3 bucket)
+
+The deploy also makes a public-read bucket, `IntroVideos`, for the two intro videos the sign-in page plays before anyone signs in. Keep nothing else in it: anyone can read it. It allows streaming (Range requests) and CORS from www.aethlo.site, aethlo.site and localhost:5173.
+
+1. Deploy (the same command as above; use your stage) and note two outputs at the end, `introVideoBucket` and `introVideoBaseUrl`:
+
+   ```bash
+   . ./.env.local
+   AWS_PROFILE=default-aethlo COGNITO_USER_POOL_ID="$VITE_USER_POOL_ID" COGNITO_CLIENT_ID="$VITE_USER_POOL_CLIENT_ID" npx sst deploy --stage staging
+   ```
+
+2. Upload the videos (from the folder that holds them) under `intro/`:
+
+   ```bash
+   BUCKET=<introVideoBucket from the deploy>
+   for l in en th; do
+     aws s3 cp "aethlo-intro-$l.mp4" "s3://$BUCKET/intro/aethlo-intro-$l.mp4" \
+       --content-type video/mp4 --cache-control "public, max-age=86400" \
+       --region ap-southeast-1 --profile default-aethlo
+   done
+   ```
+
+3. Check that anyone can stream them. Both should print `HTTP/1.1 206 Partial Content`:
+
+   ```bash
+   BASE=<introVideoBaseUrl from the deploy>
+   for l in en th; do curl -sI -H "Range: bytes=0-1" "$BASE/intro/aethlo-intro-$l.mp4" | head -1; done
+   ```
+
+4. Give the web app the base URL: add `VITE_INTRO_VIDEO_BASE_URL=<introVideoBaseUrl>` to `.env.local`, and to the Amplify Hosting environment variables for builds.
+
+To replace a video later, upload it again with the same name. Browsers may keep the old one for up to a day (the cache setting above).
+
