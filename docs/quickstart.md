@@ -57,7 +57,7 @@ aws cognito-idp delete-user-pool --user-pool-id "$USER_POOL_ID" --region ap-sout
 ```
 
 
-## Add to SES list (only for this free version)
+## Add to SES list (only for cognito free version) before email-identity request an admin to whitelist the email
 ```bash
 aws sesv2 create-email-identity --email-identity them@example.com --region ap-southeast-1 --profile default-aethlo
 ```
