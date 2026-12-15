@@ -24,6 +24,9 @@ import { setMarkdownManager } from "../agents/tools/markdown-tools";
 import { uploadAggregatedFile, fetchAggregatedFile } from "../agents/tools/aggregator-store";
 import { getReasoningLLM } from "../utils/model-setup";
 import { StopRequestedError } from "./stop";
+import { leadAgentEnabled, leadLimits, leadTools, runLeadAgent } from "./lead-agent";
+import { searchPassagesLive } from "./lead-deps";
+import { formatChatHistory, trimChatHistory } from "../agents/synthesizer";
 import {
     CLASSIFY_AND_EXPAND_SYSTEM_PROMPT,
     CLASSIFY_ROUTE_ADDENDUM,
@@ -1249,6 +1252,24 @@ export async function runMultiAgentWorkflow(params: {
         console.warn(`[Workflow] Could not load community metadata for routing: ${e}`);
     }
 
+    // ---- Lead agent (default): one model plans the answer and spawns
+    // workers within limits (see lead-agent.ts). The fixed routing below
+    // runs when AGENT_MODE=pipeline, or when the lead agent fails. ----
+    if (leadAgentEnabled() && registryLocations.length) {
+        try {
+            return await runLeadPath(state, params, registryLocations, stopPoint);
+        } catch (e) {
+            if (e instanceof StopRequestedError) throw e;
+            console.error(`[Workflow] Lead agent failed, falling back to the pipeline: ${e}`);
+            await params.streamCallback?.({
+                type: "node_complete",
+                node: "lead",
+                message: "Switching to the standard search",
+                details: { action: "fallback" },
+            });
+        }
+    }
+
     await stopPoint();
     const classifyResult = await classifyAndExpandNode(
         params.userQuery,
@@ -1554,4 +1575,125 @@ export async function runMultiAgentWorkflow(params: {
     }
 
     return state;
+}
+// ---------------------------------------------------------------------------
+// Lead agent path
+// ---------------------------------------------------------------------------
+
+type WorkflowParams = Parameters<typeof runMultiAgentWorkflow>[0];
+
+/**
+ * Run the lead agent for this question and turn its result into the
+ * workflow state the rest of the system expects: finalAnswer, a findings
+ * file in the aggregator's format (evidence view, follow-up reuse, the
+ * planner) and its S3 copy. Throws when the lead agent cannot answer, so
+ * the caller falls back to the pipeline.
+ */
+async function runLeadPath(
+    initial: MultiAgentState,
+    params: WorkflowParams,
+    locations: CommunityLocation[],
+    stopPoint: () => Promise<void>
+): Promise<MultiAgentState> {
+    const started = Date.now();
+    let state = initial;
+    const provider = state.llmProvider;
+    const leadModel = process.env.LEAD_MODEL || state.llmModelSynthesizer;
+    const workerModel = process.env.LEAD_WORKER_MODEL || state.llmModelSynthesizer;
+    const previousPath = params.previousTurns?.[0]?.aggregatedS3Path;
+    const hasGraph = leadLimits().graph > 0;
+
+    const leadLLM = (await getReasoningLLM(provider, leadModel, 0.1)) as any;
+    const workerLLM = await getReasoningLLM(provider, workerModel, 0.1);
+    const bound = leadLLM.bindTools(leadTools({ hasGraph, hasPrevious: !!previousPath }));
+
+    // The graph analysis is the existing pipeline up to the aggregator.
+    const graph = async (question: string) => {
+        state = await preprocessorNode(state, params.streamCallback, question, { route: "full" });
+        await stopPoint();
+        state = await orchestratorNode(state, params.streamCallback);
+        if (shouldContinueAfterOrchestrator(state) === "workers") {
+            await stopPoint();
+            state = await workersNode(state, params.streamCallback);
+        }
+        await stopPoint();
+        state = await aggregatorNode(state, params.streamCallback);
+        if (!state.aggregatedFilepath) return null;
+        const fs = await import("fs/promises");
+        return { content: await fs.readFile(state.aggregatedFilepath, "utf-8"), filepath: state.aggregatedFilepath };
+    };
+
+    const history = params.chatHistoryPromise
+        ? formatChatHistory(trimChatHistory(await params.chatHistoryPromise.catch(() => [] as ChatTurn[])))
+        : "";
+
+    const result = await runLeadAgent({
+        question: params.userQuery,
+        locations,
+        history,
+        mustGather: !!params.forceFullRoute,
+        emit: async (e) => {
+            await params.streamCallback?.(e);
+        },
+        stopPoint,
+        deps: {
+            lead: bound,
+            worker: workerLLM,
+            search: searchPassagesLive,
+            ...(hasGraph ? { graph } : {}),
+            ...(previousPath ? { loadPrevious: () => fetchAggregatedFile(previousPath) } : {}),
+        },
+    });
+
+    if (result.clarification) {
+        return {
+            ...state,
+            finalAnswer: result.answer,
+            synthesisQuality: "clarification",
+            retrievalRoute: "clarify",
+            currentStep: "complete",
+            status: "success",
+            completedAt: new Date().toISOString(),
+        };
+    }
+
+    // Findings file: what the lead gathered, plus the graph file when one ran.
+    let aggregatedFilepath: string | null = state.aggregatedFilepath || null;
+    let aggregatedS3Path: string | null = state.aggregatedS3Path || null;
+    if (result.findings) {
+        const fs = await import("fs/promises");
+        const path = await import("path");
+        const os = await import("os");
+        const dir = state.requestId ? `/tmp/${state.requestId}` : os.tmpdir();
+        await fs.mkdir(dir, { recursive: true });
+        aggregatedFilepath = path.join(dir, "lead_findings.md");
+        await fs.writeFile(aggregatedFilepath, result.findings, "utf-8");
+        if (state.chatSessionId && state.chatTime) {
+            aggregatedS3Path =
+                (await uploadAggregatedFile(aggregatedFilepath, state.chatSessionId, state.chatTime).catch((e) => {
+                    console.warn(`[Workflow] Lead findings upload failed: ${e}`);
+                    return null;
+                })) || aggregatedS3Path;
+        }
+    }
+
+    console.log(
+        `📊 WORKFLOW SUMMARY (lead agent)\nSteps: ${result.usage.steps}, searches: ${result.usage.searches}, ` +
+        `worker rounds: ${result.usage.workerRounds} (${result.usage.workers} villages), graph: ${result.usage.graph}\n` +
+        `Time: ${((Date.now() - started) / 1000).toFixed(1)}s`
+    );
+
+    return {
+        ...state,
+        finalAnswer: result.answer,
+        synthesisQuality: result.findings ? "good" : "basic",
+        retrievalRoute: "lead",
+        aggregatedFilepath,
+        aggregatedS3Path,
+        preprocessor_community_labels: { ...result.labels, ...state.preprocessor_community_labels },
+        currentStep: "complete",
+        status: "success",
+        executionTimeSeconds: (Date.now() - started) / 1000,
+        completedAt: new Date().toISOString(),
+    };
 }

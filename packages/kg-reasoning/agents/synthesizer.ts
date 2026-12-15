@@ -153,7 +153,7 @@ function estimateTokens(text: string): number {
  * Removes verbatim turns from the OLDEST end first, preserving the digest
  * entry and the most recent verbatim turns.
  */
-function trimChatHistory(history: ChatTurn[]): ChatTurn[] {
+export function trimChatHistory(history: ChatTurn[]): ChatTurn[] {
   if (!history || !history.length) return [];
   const rendered = formatChatHistory(history);
   if (rendered.length <= HISTORY_MAX_CHARS) return history;
@@ -192,7 +192,7 @@ function truncateSection(sectionText: string): string {
   );
 }
 
-function formatChatHistory(history?: ChatTurn[]): string {
+export function formatChatHistory(history?: ChatTurn[]): string {
   if (!history || history.length === 0) return "";
 
   const digestTurns = history.filter((t) => t.isDigest || t.role === "system");
@@ -769,7 +769,7 @@ function noInfoAnswer(thai: boolean): string {
 }
 
 /** Text of a model reply, whether a string or content blocks. */
-function contentText(content: unknown): string {
+export function contentText(content: unknown): string {
   if (typeof content === "string") return content.trim();
   if (Array.isArray(content)) {
     return content
@@ -781,7 +781,7 @@ function contentText(content: unknown): string {
 }
 
 /** Try once more after a short pause (rate limits, a dropped connection). */
-async function withRetry<T>(fn: () => Promise<T>, waitMs = 1500): Promise<T> {
+export async function withRetry<T>(fn: () => Promise<T>, waitMs = 1500): Promise<T> {
   try {
     return await fn();
   } catch (e) {
@@ -794,7 +794,7 @@ async function withRetry<T>(fn: () => Promise<T>, waitMs = 1500): Promise<T> {
 
 
 /** Drop a heading or bold line repeating the community's name at the top of its part. */
-function stripLeadingHeading(text: string, name: string): string {
+export function stripLeadingHeading(text: string, name: string): string {
   const lines = text.trim().split("\n");
   const first = (lines[0] || "").replace(/^#+\s*|\*\*/g, "").trim();
   const bare = name.replace(/\s*\(.*\)$/, "").trim();

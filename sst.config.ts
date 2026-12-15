@@ -56,8 +56,9 @@ export default $config({
       handler: "packages/kg-reasoning/index.handler",
       streaming: true,
       url,
-      // Plan mode adds a planner step after the full pipeline.
-      timeout: "5 minutes",
+      // Plan mode adds a planner step after the full pipeline; the lead
+      // agent may queue a worker for every village.
+      timeout: "10 minutes",
       // Grants the function DynamoDB access to chatTable and links its name.
       link: [chatTable],
       environment: {
@@ -66,6 +67,12 @@ export default $config({
         ORCHESTRATOR_MODEL: "openai/gpt-4.1-mini",
         WORKER_MODEL: "openai/gpt-4.1-mini",
         SYNTHESIZER_MODEL: "openai/gpt-4.1-mini",
+        // "lead": one lead agent plans each answer and spawns village
+        // workers (packages/kg-reasoning/workflows/lead-agent.ts).
+        // "pipeline": the fixed fast/full/registry routing.
+        AGENT_MODE: "lead",
+        LEAD_MODEL: "openai/gpt-4.1",
+        LEAD_WORKER_MODEL: "openai/gpt-4.1-mini",
         // Builds the action plan in Plan mode (packages/kg-reasoning/agents/planner.ts).
         PLANNER_MODEL: "openai/gpt-4.1",
         OPENAI_EMBEDDING_MODEL: "openai/text-embedding-3-small",

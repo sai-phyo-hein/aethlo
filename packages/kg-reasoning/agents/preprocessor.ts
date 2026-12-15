@@ -340,6 +340,7 @@ export class PreProcessor {
             resolution: locationResult.status === "matched" ? "matched" : locationResult.status === "unscoped" ? "unscoped" : "llm",
             resolvedIds: resolvedCommunityIds,
             allIds: locations.map((l) => l.unique_id),
+            evidenceCommunities: new Set(evidence.map((e: { community_id?: string | null }) => e.community_id).filter(Boolean)).size,
         });
         if (coverageIds.length > coverageMaxCommunities()) {
             console.warn(`  ⚠️  Coverage capped: ${coverageIds.length} communities in scope, searching the first ${coverageMaxCommunities()} (COVERAGE_MAX_COMMUNITIES)`);

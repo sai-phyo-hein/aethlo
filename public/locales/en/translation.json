@@ -314,7 +314,10 @@
       "orchestrator": ["Planning the steps", "Mapping out the steps", "Laying out the plan", "Sketching the order"],
       "workers": ["Cooking", "At the stove", "Working the pans", "Firing the burners"],
       "aggregator": ["Mixing it together", "Bringing it together", "Combining the pots", "Stirring it in"],
-      "synthesizer": ["Serving it up", "Plating it up", "Finishing the dish", "Bringing it to the table"]
+      "synthesizer": ["Serving it up", "Plating it up", "Finishing the dish", "Bringing it to the table"],
+      "lead": ["Head cook planning", "Head cook deciding", "Head cook at the pass"],
+      "search": ["Tasting from the pantry", "Checking the pantry"],
+      "village_workers": ["One cook per village", "Cooks in every village"]
     },
     "messages": {
       "classify": {
@@ -355,6 +358,26 @@
         "running": ["Plating the final dish...", "Getting it on the plate...", "Finishing touches...", "Almost ready to serve..."],
         "completeQuality": ["Dish is ready · {{q}}", "Served — {{q}}", "On the table · {{q}}", "Plated and ready: {{q}}"],
         "complete": ["Dish is ready", "Plated and served", "It's on the table", "Dinner's served"]
+      },
+      "lead": {
+        "running": ["Deciding what this question needs...", "Working out the next step...", "Planning how to answer..."],
+        "search": ["Going to look through the documents", "Checking the source documents first"],
+        "workers": ["Sending one cook to each village", "Every village gets its own cook"],
+        "graph": ["Tracing the connections in the knowledge graph", "Following how things link together"],
+        "previous": ["Reusing what we found last time", "Picking up the last batch"],
+        "gather": ["Gathering evidence before planning", "Collecting evidence for the plan first"],
+        "clarify": ["Need a bit more detail from you", "Asking you a quick question first"],
+        "answer": ["Ready to answer", "Got what we need"],
+        "fallback": ["Switching to the standard search", "Taking the usual route instead"],
+        "complete": ["Next step decided", "Decided"]
+      },
+      "search": {
+        "running": ["Looking through the documents...", "Searching the source documents..."],
+        "complete": ["Found {{n}} passages", "{{n}} passages to read"]
+      },
+      "village_workers": {
+        "running": ["{{done}}/{{total}} villages done", "Village cooks at work · {{done}}/{{total}}"],
+        "complete": ["All {{total}} villages reported", "{{total}} village reports in"]
       },
       "default": {
         "running": ["Working...", "Still at it...", "Cooking along..."],

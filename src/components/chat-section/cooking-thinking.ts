@@ -20,6 +20,11 @@ export const NODE_EMOJI: Record<string, string> = {
   workers: "🍳",
   aggregator: "🥣",
   synthesizer: "🍽️",
+  // Lead agent (default backend mode): the head cook plans, tastes from the
+  // pantry, and sends one cook to each village.
+  lead: "👩‍🍳",
+  search: "🔎",
+  village_workers: "🧑‍🍳",
 };
 
 // Friendly progress line for a step, derived from its node + status + details rather
@@ -143,6 +148,22 @@ export function getCookingMessage(step: ThinkingStep, t: TFunction): string {
         return pick(pool(t, "messages.synthesizer.communities"), seed, { done: d.done ?? 0, total: d.total });
       if (d.stage === "overview") return pick(pool(t, "messages.synthesizer.overview"), seed, { total: d.total ?? "" });
       return pick(pool(t, "messages.synthesizer.running"), seed);
+
+    case "lead": {
+      if (!done) return pick(pool(t, "messages.lead.running"), seed);
+      const action = typeof d.action === "string" ? d.action : "";
+      const found = pool(t, `messages.lead.${action}`);
+      return found.length ? pick(found, seed) : pick(pool(t, "messages.lead.complete"), seed);
+    }
+
+    case "search":
+      return done
+        ? pick(pool(t, "messages.search.complete"), seed, { n: typeof d.passages === "number" ? d.passages : 0 })
+        : pick(pool(t, "messages.search.running"), seed);
+
+    case "village_workers":
+      if (done) return pick(pool(t, "messages.village_workers.complete"), seed, { total: d.total ?? "" });
+      return pick(pool(t, "messages.village_workers.running"), seed, { done: d.done ?? 0, total: d.total ?? "" });
 
     default:
       return step.message || pick(done ? pool(t, "messages.default.complete") : pool(t, "messages.default.running"), seed);

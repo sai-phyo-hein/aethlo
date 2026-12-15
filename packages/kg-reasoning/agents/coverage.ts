@@ -38,6 +38,9 @@ const COVERAGE_RE = new RegExp(
     "i"
 );
 
+/** A general question whose top passages span this many communities covers them all. */
+export const SPREAD_COMMUNITIES = 3;
+
 /** Does the question ask about many/all communities or compare them? */
 export function isCoverageQuery(query: string): boolean {
     return COVERAGE_RE.test(query || "");
@@ -56,11 +59,18 @@ export function coverageCommunityIds(params: {
     resolution: "matched" | "unscoped" | "llm";
     resolvedIds: string[];
     allIds: string[];
+    /**
+     * How many communities the plain top-passage search already reached.
+     * A general question whose best passages come from several villages
+     * is about all of them: without this, only the ~5 villages that won
+     * the global top 10 got any evidence (and their own agent).
+     */
+    evidenceCommunities?: number;
 }): string[] {
     const { query, resolution, resolvedIds, allIds } = params;
     let ids: string[] = [];
     if ((resolution === "matched" || resolution === "llm") && resolvedIds.length >= 2) ids = resolvedIds;
-    else if (resolution === "unscoped" && isCoverageQuery(query)) ids = allIds;
+    else if (resolution === "unscoped" && (isCoverageQuery(query) || (params.evidenceCommunities ?? 0) >= SPREAD_COMMUNITIES)) ids = allIds;
     return Array.from(new Set(ids.filter(Boolean)));
 }
 

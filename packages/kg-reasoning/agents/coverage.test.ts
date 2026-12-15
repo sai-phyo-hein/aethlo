@@ -21,6 +21,14 @@ describe("isCoverageQuery / coverageCommunityIds", () => {
         expect(coverageCommunityIds({ query: "compare all villages", resolution: "unscoped", resolvedIds: all, allIds: all })).toEqual(all);
         expect(coverageCommunityIds({ query: "what crops grow here", resolution: "unscoped", resolvedIds: all, allIds: all })).toEqual([]);
     });
+
+    it("covers every community when a general question's top passages already span several", () => {
+        const all = ["a", "b", "c", "d", "e", "f"];
+        expect(coverageCommunityIds({ query: "what problems do people face", resolution: "unscoped", resolvedIds: all, allIds: all, evidenceCommunities: 5 })).toEqual(all);
+        expect(coverageCommunityIds({ query: "what problems do people face", resolution: "unscoped", resolvedIds: all, allIds: all, evidenceCommunities: 2 })).toEqual([]);
+        // A named single village stays scoped, whatever the passages span.
+        expect(coverageCommunityIds({ query: "water in บ้านA", resolution: "matched", resolvedIds: ["a"], allIds: all, evidenceCommunities: 5 })).toEqual([]);
+    });
 });
 
 describe("mapLimit", () => {
