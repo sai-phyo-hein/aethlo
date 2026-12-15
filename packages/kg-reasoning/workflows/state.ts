@@ -200,6 +200,9 @@ export interface MultiAgentState {
     preprocessor_raw_predicate_names: string[];
     preprocessor_community_ids: string[];
     preprocessor_community_labels: Record<string, string>;
+    // Communities the question must cover (comparison / all / multi-
+    // community scope); [] for an ordinary question. See agents/coverage.ts.
+    preprocessor_coverage_community_ids: string[];
     preprocessor_entity_details: Record<string, CanonicalDetail>;
     preprocessor_predicate_details: Record<string, CanonicalDetail>;
     preprocessor_entities_by_community: Record<string, string[]>;
@@ -318,6 +321,7 @@ export function createInitialState(params: {
         preprocessor_raw_predicate_names: [],
         preprocessor_community_ids: [],
         preprocessor_community_labels: {},
+        preprocessor_coverage_community_ids: [],
         preprocessor_entity_details: {},
         preprocessor_predicate_details: {},
         preprocessor_entities_by_community: {},
@@ -400,6 +404,7 @@ export function updateStateFromPreprocessor(
         preprocessor_raw_predicate_names: preprocessorOutput.raw_predicate_names || [],
         preprocessor_community_ids: preprocessorOutput.community_ids || [],
         preprocessor_community_labels: preprocessorOutput.community_labels || {},
+        preprocessor_coverage_community_ids: preprocessorOutput.coverage_community_ids || [],
         preprocessor_entity_details: preprocessorOutput.entity_details || {},
         preprocessor_predicate_details: preprocessorOutput.predicate_details || {},
         preprocessor_entities_by_community: preprocessorOutput.entities_by_community || {},

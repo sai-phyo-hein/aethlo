@@ -348,7 +348,9 @@ class QdrantToolsManager {
         queryTexts: string[],
         limit: number = 5,
         threshold: number = 0.7,
-        communityIds?: string[]
+        communityIds?: string[],
+        /** Precomputed query embeddings (one per queryText), to embed once for many filtered searches. */
+        precomputedEmbeddings?: number[][]
     ): Promise<EvidenceResult[]> {
         await this.ensureInitialized();
         if (!queryTexts.length) return [];
@@ -378,7 +380,9 @@ class QdrantToolsManager {
         if (rawSpec.sparse_vector_name_en) sparseMap["_en"] = rawSpec.sparse_vector_name_en;
         if (rawSpec.sparse_vector_name_th) sparseMap["_th"] = rawSpec.sparse_vector_name_th;
 
-        const embeddings = await this.getEvidenceEmbeddings(queryTexts);
+        const embeddings = precomputedEmbeddings && precomputedEmbeddings.length === queryTexts.length
+            ? precomputedEmbeddings
+            : await this.getEvidenceEmbeddings(queryTexts);
 
         // Build all (queryText, embedding, denseName) tasks
         interface SearchTask {

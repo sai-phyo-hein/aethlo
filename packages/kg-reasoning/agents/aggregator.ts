@@ -68,6 +68,7 @@
  */
 
 import { getManager as getMdManager } from "./tools/markdown-tools";
+import { selectWithCommunityFloor } from "./coverage";
 
 const RESULT_BLOCK_RE = /### Result \d+\s*\n```json\s*\n([\s\S]*?)\n```/g;
 // Matches the <!-- CHUNK_START: {id} community: {cid} --> ... <!-- CHUNK_END: {id} -->
@@ -741,11 +742,24 @@ export async function aggregateResults(
   }
 
   const seenValues = Object.values(seen);
-  if (!seenValues.length) {
+  // Passages the preprocessor fetched still make an answer when the graph
+  // returned nothing for them; only with neither is there no file.
+  const hasChunkText = Object.values(mergedChunkTexts).some((c) => c?.text);
+  if (!seenValues.length && !hasChunkText) {
     return { filepath: null, result_count: 0 };
   }
 
-  const ranked = seenValues.sort((a, b) => b.score - a.score).slice(0, maxResults);
+  // Global top-N by score would let communities with higher-scoring
+  // results push others out entirely. Keep each community's best results
+  // first (a per-community floor), then fill the cap by score.
+  const ranked = selectWithCommunityFloor(
+    seenValues.sort((a, b) => b.score - a.score),
+    (item) => {
+      const cids = resultCommunityIds(item.result);
+      return cids.length ? cids : ["unknown"];
+    },
+    maxResults
+  );
 
   const filepath = await writeAggregatedFile(
     ranked, userQuery, entityDetails, predicateDetails, mergedChunkTexts, communityLabels
@@ -944,6 +958,15 @@ async function writeAggregatedFile(
   // Community order: by the best (highest-ranked) result in each group, so
   // communities with more relevant content surface first.
   const communityOrder = Object.keys(byCommunity).sort((a, b) => bestRank[a] - bestRank[b]);
+  // Communities with fetched passages but no graph result still get a
+  // section (passages only) after the others, instead of vanishing.
+  for (const entry of Object.values(chunkTexts)) {
+    const cid = entry?.community_id;
+    if (cid && entry.text && !byCommunity[cid]) {
+      byCommunity[cid] = [];
+      communityOrder.push(cid);
+    }
+  }
 
   const lines: string[] = [];
   lines.push(`# Aggregated results for: ${userQuery}\n`);

@@ -69,9 +69,43 @@ import { ChatOpenAI } from "@langchain/openai";
 
 import { getReasoningLLM } from "../utils/model-setup";
 import { splitByCommunity } from "./aggregator";
+import { chunk, mapLimit, missingCommunities } from "./coverage";
 import type { ChatTurn } from "../workflows/state";
 
 const MAP_REDUCE_COMMUNITY_THRESHOLD = 3;
+
+// Coverage-safe map-reduce (see coverage.ts):
+// - at most MAP_CONCURRENCY community summaries run at once, each retried
+//   once; a community whose summary still fails keeps a raw excerpt, so it
+//   is never dropped from the answer;
+// - above REDUCE_GROUP_SIZE communities (or REDUCE_MAX_CHARS of summaries)
+//   the summaries are first merged in groups that keep one entry per
+//   community, then the final answer is written from those;
+// - the final answer is checked for every community in scope, and repaired
+//   once if any is missing.
+const MAP_CONCURRENCY = 6;
+const REDUCE_GROUP_SIZE = 10;
+const REDUCE_MAX_CHARS = 120_000;
+const FAILED_SUMMARY_EXCERPT_CHARS = 3_000;
+
+/** Communities a question must cover, with their display names. */
+export interface CoverageScope {
+  communityIds: string[];
+  labels: Record<string, string>;
+}
+
+const GROUP_MERGE_SYSTEM_PROMPT = `You merge several per-community summaries into one shorter block, as an intermediate step of a larger multi-community answer. You are not writing the final answer.
+
+Rules:
+- Keep EVERY community as its own entry, under a heading with its exact name as given. Never merge two communities into one entry and never leave one out, even if it has no relevant information (then say so in one line).
+- Keep every fact, figure, name and relationship that bears on the question. Shorten wording, not content.
+- Do not compare communities, conclude or recommend; that happens later.
+- Write in the language the calling instruction specifies.`;
+
+const COVERAGE_REPAIR_SYSTEM_PROMPT = `You are fixing an answer that left out some communities the question was about. You get the question, the current answer, and the summaries of the missing communities.
+
+Return the COMPLETE corrected answer: the current answer with the missing communities worked in where they belong (in a comparison, table or ranking, add them there; otherwise add a short part for each). Keep everything else in the answer as it is. Name each community as given. If a community's summary says nothing relevant was found, say that briefly for it. Do not mention that the answer was corrected.
+Write in the language the calling instruction specifies.`;
 
 // Token budget constants — all in CHARACTERS (not tokens).
 // Estimate: ~3.5 chars per token for mixed Thai/English.
@@ -438,7 +472,8 @@ export class SynthesizerAgent {
   async synthesizeAnswer(
     userQuery: string,
     aggregatedFilepath?: string | null,
-    chatHistory?: ChatTurn[]
+    chatHistory?: ChatTurn[],
+    coverage?: CoverageScope
   ): Promise<SynthesisResult> {
     let content: string;
     let filesRead: number;
@@ -475,9 +510,11 @@ export class SynthesizerAgent {
     // Route: map-reduce if combined char count exceeds budget OR if
     // community count is at/above the community threshold.
     const combinedChars = content.length + historyBlock.length;
+    const coverageMode = !!coverage && coverage.communityIds.length >= 2;
     const useMapReduce =
       combinedChars > TOKEN_BUDGET_CHARS ||
-      sections.length >= MAP_REDUCE_COMMUNITY_THRESHOLD;
+      sections.length >= MAP_REDUCE_COMMUNITY_THRESHOLD ||
+      (coverageMode && sections.length >= 2);
 
     let answer: string;
     if (useMapReduce) {
@@ -494,7 +531,7 @@ export class SynthesizerAgent {
       const effectiveSections: [string, string][] = cappedSections.length > 0
         ? cappedSections
         : [["all", truncateSection(content)] as [string, string]];
-      answer = await this.synthesizeMapReduce(userQuery, effectiveSections, historyBlock);
+      answer = await this.synthesizeMapReduce(userQuery, effectiveSections, historyBlock, coverageMode ? coverage : undefined);
     } else {
       answer = await this.synthesizeOneShot(userQuery, content, historyBlock);
     }
@@ -585,11 +622,102 @@ export class SynthesizerAgent {
   private async synthesizeMapReduce(
     userQuery: string,
     sections: [string, string][],
-    historyBlock: string
+    historyBlock: string,
+    coverage?: CoverageScope
   ): Promise<string> {
     const language = detectResponseLanguage(userQuery);
+    const labels = coverage?.labels ?? {};
     const summaries = await this.summarizeCommunitiesParallel(userQuery, sections, language);
-    return this.combineSummaries(userQuery, summaries, language, historyBlock);
+
+    // Communities in scope that retrieval found nothing for: told to the
+    // final step so the answer says so, instead of silently skipping them.
+    const withData = new Set(sections.map(([cid]) => cid));
+    const noData = (coverage?.communityIds ?? []).filter((id) => !withData.has(id));
+
+    const reduced = await this.reduceInGroups(userQuery, summaries, language, labels);
+    let answer = await this.combineSummaries(userQuery, reduced, language, historyBlock, {
+      mustCover: coverage ? sections.map(([cid]) => displayName(cid, labels)) : [],
+      noData: noData.map((id) => displayName(id, labels)),
+    });
+
+    if (coverage) {
+      const missing = missingCommunities(answer, Array.from(withData).filter((id) => id !== "all" && id !== "unknown"), labels);
+      if (missing.length) {
+        console.warn(`[Synthesizer] Answer left out ${missing.length} communit(ies): ${missing.join(", ")} — repairing`);
+        answer = await this.repairCoverage(userQuery, answer, summaries.filter(([cid]) => missing.includes(cid)), language, labels);
+      }
+    }
+    return answer;
+  }
+
+  /**
+   * Many communities: merge summaries in groups (one entry per community
+   * kept) until they fit one final call. Returns [heading, text] pairs.
+   */
+  private async reduceInGroups(
+    userQuery: string,
+    summaries: [string, string][],
+    language: string,
+    labels: Record<string, string>
+  ): Promise<[string, string][]> {
+    let blocks: [string, string][] = summaries.map(([cid, text]) => [displayName(cid, labels), text]);
+    const size = (b: [string, string][]) => b.reduce((n, [, t]) => n + t.length, 0);
+    let round = 0;
+    while ((blocks.length > REDUCE_GROUP_SIZE || size(blocks) > REDUCE_MAX_CHARS) && blocks.length > 1 && round < 3) {
+      round++;
+      const groups = chunk(blocks, REDUCE_GROUP_SIZE);
+      console.log(`[Synthesizer] Reduce round ${round}: ${blocks.length} blocks -> ${groups.length} groups`);
+      const llm = await this.getLLM();
+      blocks = await mapLimit(groups, MAP_CONCURRENCY, async (group, gi): Promise<[string, string]> => {
+        const names = group.map(([h]) => h);
+        const body = group.map(([h, t]) => `### ${h}\n${t}`).join("\n\n");
+        try {
+          const response = await withRetry(() => llm.invoke([
+            new SystemMessage({ content: GROUP_MERGE_SYSTEM_PROMPT }),
+            new HumanMessage({
+              content:
+                `**User's Question:** ${userQuery}\n\n**Summaries (${names.length} communities: ${names.join("; ")}):**\n\n${body}\n\n` +
+                `Merge these, keeping one entry per community. Write in ${language}.`,
+            }),
+          ]));
+          const text = contentText(response.content);
+          if (text) return [`Group ${round}.${gi + 1} (${names.join("; ")})`, text];
+        } catch (e) {
+          console.error(`[Synthesizer] Group merge failed, passing the group through unmerged: ${e}`);
+        }
+        return [`Group ${round}.${gi + 1}`, body];
+      });
+    }
+    return blocks;
+  }
+
+  /** One repair call that adds the missing communities; falls back to appending them. */
+  private async repairCoverage(
+    userQuery: string,
+    answer: string,
+    missing: [string, string][],
+    language: string,
+    labels: Record<string, string>
+  ): Promise<string> {
+    const missingBlock = missing.map(([cid, t]) => `### ${displayName(cid, labels)}\n${t}`).join("\n\n");
+    try {
+      const llm = await this.getLLM();
+      const response = await llm.invoke([
+        new SystemMessage({ content: COVERAGE_REPAIR_SYSTEM_PROMPT }),
+        new HumanMessage({
+          content:
+            `**Question:** ${userQuery}\n\n**Current answer:**\n\n${answer}\n\n` +
+            `**Summaries of the communities it left out:**\n\n${missingBlock}\n\n` +
+            `Return the complete corrected answer in ${language}.`,
+        }),
+      ]);
+      const fixed = contentText(response.content);
+      if (fixed && fixed.length >= answer.length * 0.8) return fixed;
+    } catch (e) {
+      console.error(`[Synthesizer] Coverage repair failed, appending the missing communities: ${e}`);
+    }
+    const lines = missing.map(([cid, t]) => `- **${displayName(cid, labels)}**: ${firstSentence(t)}`);
+    return `${answer}\n\n${lines.join("\n")}`;
   }
 
   /**
@@ -606,7 +734,7 @@ export class SynthesizerAgent {
   ): Promise<[string, string][]> {
     const llm = await this.getLLM();
 
-    const summarizeOne = async ([communityId, sectionText]: [string, string]): Promise<[string, string]> => {
+    const summarizeOneOnce = async ([communityId, sectionText]: [string, string]): Promise<[string, string]> => {
       const messages = [
         new SystemMessage({ content: COMMUNITY_SUMMARY_SYSTEM_PROMPT }),
         new HumanMessage({
@@ -619,10 +747,20 @@ export class SynthesizerAgent {
         }),
       ];
       const response = await llm.invoke(messages);
-      return [communityId, ((response.content as string) || "").trim()];
+      return [communityId, contentText(response.content)];
     };
 
-    return Promise.all(sections.map(summarizeOne));
+    // Bounded concurrency, one retry, and never drop a community: if its
+    // summary still fails (or comes back empty), pass a raw excerpt on.
+    return mapLimit(sections, MAP_CONCURRENCY, async (section): Promise<[string, string]> => {
+      try {
+        const [cid, summary] = await withRetry(() => summarizeOneOnce(section));
+        if (summary) return [cid, summary];
+      } catch (e) {
+        console.error(`[Synthesizer] Summary failed for community ${section[0]}, using an excerpt: ${e}`);
+      }
+      return [section[0], `(Excerpt of retrieved content; not summarized)\n${section[1].slice(0, FAILED_SUMMARY_EXCERPT_CHARS)}`];
+    });
   }
 
   /**
@@ -634,11 +772,21 @@ export class SynthesizerAgent {
     userQuery: string,
     summaries: [string, string][],
     language: string,
-    historyBlock: string
+    historyBlock: string,
+    scope: { mustCover: string[]; noData: string[] } = { mustCover: [], noData: [] }
   ): Promise<string> {
     const summaryBlock = summaries
       .map(([cid, summary]) => `### Community: ${cid}\n${summary}`)
       .join("\n\n");
+    const scopeBlock =
+      (scope.mustCover.length
+        ? `\n\n**Communities this answer must cover (${scope.mustCover.length}), each by name:** ${scope.mustCover.join("; ")}.` +
+          ` In a comparison or ranking, include every one of them.`
+        : "") +
+      (scope.noData.length
+        ? `\n\n**Communities in scope with no information in the knowledge base:** ${scope.noData.join("; ")}.` +
+          ` Say briefly that nothing was found for them; do not guess.`
+        : "");
 
     const llm = await this.getLLM();
     const messages = [
@@ -646,13 +794,13 @@ export class SynthesizerAgent {
       new HumanMessage({
         content:
           `${historyBlock ? historyBlock + "\n\n" : ""}**Question:** ${userQuery}\n\n` +
-          `**Per-community summaries:**\n\n${summaryBlock}\n\n` +
+          `**Per-community summaries:**\n\n${summaryBlock}${scopeBlock}\n\n` +
           `Combine these into one full, complete answer to the question above, ` +
           `following the system instructions exactly. Respond in ${language}.`,
       }),
     ];
-    const response = await llm.invoke(messages);
-    return ((response.content as string) || "").trim();
+    const response = await withRetry(() => llm.invoke(messages));
+    return contentText(response.content);
   }
 
   /**
@@ -711,3 +859,39 @@ export class SynthesizerAgent {
 }
 
 export default SynthesizerAgent;
+
+/** "Label (id)" when a label exists, else the id. */
+function displayName(id: string, labels: Record<string, string>): string {
+  const label = labels[id];
+  return label && label !== id ? `${label} (${id})` : id;
+}
+
+/** Text of a model reply, whether a string or content blocks. */
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map((c) => (typeof c === "string" ? c : c && typeof c === "object" && "text" in c && typeof c.text === "string" ? c.text : ""))
+      .join("")
+      .trim();
+  }
+  return "";
+}
+
+/** Try once more after a short pause (rate limits, a dropped connection). */
+async function withRetry<T>(fn: () => Promise<T>, waitMs = 1500): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    await new Promise((r) => setTimeout(r, waitMs));
+    return fn().catch((e2) => {
+      throw e2 ?? e;
+    });
+  }
+}
+
+function firstSentence(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const m = flat.match(/^(.{20,300}?[.!?。])\s/);
+  return m ? m[1] : flat.slice(0, 300);
+}

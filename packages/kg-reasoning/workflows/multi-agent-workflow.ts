@@ -1050,10 +1050,16 @@ export async function synthesizerNode(
         // Run synthesizer — passes aggregatedFilepath (not markdownFiles)
         // and the resolved chat history. strategies is passed through for
         // metadata only.
+        // A question about several/all communities must cover each of them
+        // (see agents/coverage.ts); labels let the answer name them.
+        const coverageIds = state.preprocessor_coverage_community_ids || [];
         const result = await synthesizerAgent.synthesizeAnswer(
             state.userQuery,
             state.aggregatedFilepath,
-            resolvedChatHistory
+            resolvedChatHistory,
+            coverageIds.length >= 2
+                ? { communityIds: coverageIds, labels: state.preprocessor_community_labels || {} }
+                : undefined
         );
 
         // Update state with synthesizer results

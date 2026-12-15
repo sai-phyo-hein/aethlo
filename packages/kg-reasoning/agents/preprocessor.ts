@@ -54,6 +54,7 @@
  * LLM, no extra Qdrant call.
  */
 
+import { coverageCommunityIds, coverageMaxCommunities, ensureSourceFloor, mapLimit, mergeEvidence } from "./coverage";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 
 import { getReasoningLLM } from "../utils/model-setup";
@@ -159,6 +160,12 @@ export interface ChunkTextEntry {
 }
 
 export interface PreProcessorOutput {
+    /**
+     * Communities this question must cover (a comparison, "all villages",
+     * or a place that spans several communities); [] for an ordinary
+     * question. See coverage.ts.
+     */
+    coverage_community_ids: string[];
     expanded_query: string;
     evidence_ids: string[];
     entity_ids: string[];
@@ -324,6 +331,28 @@ export class PreProcessor {
             ]);
         }
 
+        // Step 2b – COVERAGE: a question about several or all communities
+        // searches each one separately (one filtered search per community,
+        // query embedded once), so every community in scope gets its own
+        // best passages instead of competing for one global top 10.
+        let coverageIds = coverageCommunityIds({
+            query: userQuery,
+            resolution: locationResult.status === "matched" ? "matched" : locationResult.status === "unscoped" ? "unscoped" : "llm",
+            resolvedIds: resolvedCommunityIds,
+            allIds: locations.map((l) => l.unique_id),
+        });
+        if (coverageIds.length > coverageMaxCommunities()) {
+            console.warn(`  ⚠️  Coverage capped: ${coverageIds.length} communities in scope, searching the first ${coverageMaxCommunities()} (COVERAGE_MAX_COMMUNITIES)`);
+            coverageIds = coverageIds.slice(0, coverageMaxCommunities());
+        }
+        if (coverageIds.length >= 2) {
+            const perCommunity = await this.searchEvidencePerCommunity(expanded, coverageIds);
+            const before = new Set(evidence.map((e: { community_id?: string | null }) => e.community_id)).size;
+            evidence = mergeEvidence(evidence, perCommunity);
+            const after = new Set(evidence.map((e: { community_id?: string | null }) => e.community_id)).size;
+            console.log(`  🧭 Coverage search over ${coverageIds.length} communities: evidence now spans ${after} (was ${before})`);
+        }
+
         if (!evidence.length) {
             return this.emptyResult(expanded, route, communityResolution);
         }
@@ -382,6 +411,7 @@ export class PreProcessor {
                 allFilteredRawPredicates: all.predicates,
                 route,
                 communityResolution,
+                coverageIds,
             });
         }
 
@@ -395,6 +425,16 @@ export class PreProcessor {
             // still runs over everything rather than losing all evidence.
             console.log(`  ⚠️  Source selection failed (${e}), keeping all sources`);
             selectedKeys = Object.keys(sources);
+        }
+
+        // Coverage: Stage A must not drop a whole community from a
+        // comparison. Put back each dropped community's best passage.
+        if (coverageIds.length >= 2) {
+            const before = selectedKeys.length;
+            selectedKeys = ensureSourceFloor(selectedKeys, sources);
+            if (selectedKeys.length > before) {
+                console.log(`  🧭 Coverage floor: re-added ${selectedKeys.length - before} passage(s) for communities Stage A dropped`);
+            }
         }
 
         if (!selectedKeys.length) {
@@ -486,6 +526,7 @@ export class PreProcessor {
             allFilteredRawPredicates: filteredPredicates,
             route,
             communityResolution,
+            coverageIds,
         });
     }
 
@@ -512,6 +553,33 @@ export class PreProcessor {
     private async searchEvidence(expandedQuery: string, communityIds?: string[]): Promise<any[]> {
         const manager = this.getQdrantManager();
         return manager.searchEvidence([expandedQuery], 10, 0.2, communityIds);
+    }
+
+    /**
+     * Coverage search: the best few passages of EACH community, one
+     * filtered search per community, the query embedded once. A failed
+     * search for one community is logged and skipped, never fatal.
+     */
+    private async searchEvidencePerCommunity(expandedQuery: string, communityIds: string[]) {
+        const manager = this.getQdrantManager();
+        const perCommunity = Number(process.env.COVERAGE_EVIDENCE_PER_COMMUNITY) || 4;
+        let embeddings: number[][] | undefined;
+        try {
+            embeddings = await manager.getEvidenceEmbeddings([expandedQuery]);
+        } catch {
+            embeddings = undefined; // searchEvidence embeds on its own
+        }
+        const lists = await mapLimit(communityIds, 8, async (cid) => {
+            try {
+                return await manager.searchEvidence([expandedQuery], perCommunity, 0.2, [cid], embeddings);
+            } catch (e) {
+                console.warn(`  ⚠️  Coverage search failed for community ${cid}: ${e}`);
+                return [];
+            }
+        });
+        // The filter is applied inside Qdrant; keep only matching points in
+        // case a cluster ignores it, so one village can't fill another's slot.
+        return lists.flatMap((list, i) => list.filter((e: { community_id?: string | null }) => e.community_id === communityIds[i]));
     }
 
     // ------------------------------------------------------------------
@@ -1369,6 +1437,7 @@ export class PreProcessor {
         allFilteredRawPredicates?: string[];
         route?: RetrievalRoute;
         communityResolution?: PreProcessorOutput["community_resolution"];
+        coverageIds?: string[];
     }): PreProcessorOutput {
         const { queryType, needsPathing, needsCommunity } = this.classifyQuery(
             params.userQuery,
@@ -1407,6 +1476,7 @@ export class PreProcessor {
             needs_community: needsCommunity,
             retrieval_route: params.route || "full",
             community_resolution: params.communityResolution || "none",
+            coverage_community_ids: params.coverageIds || [],
         };
     }
 
@@ -1464,6 +1534,7 @@ export class PreProcessor {
             needs_community: false,
             retrieval_route: route,
             community_resolution: communityResolution,
+            coverage_community_ids: [],
         };
     }
 }
