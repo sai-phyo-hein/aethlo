@@ -20,6 +20,10 @@ declare module "sst" {
       "name": string
       "type": "sst.aws.Dynamo"
     }
+    "IntroVideos": {
+      "name": string
+      "type": "sst.aws.Bucket"
+    }
     "UserAdmin": {
       "name": string
       "type": "sst.aws.Function"
