@@ -91,7 +91,7 @@ Replace the placeholder values with your actual credentials. See `amplify/.env.e
 
 ```bash
 cd aethlo
-AWS_PROFILE=<name> npx sst deploy --stage <stack_name e.g. staging>
+AWS_PROFILE=<name> COGNITO_USER_POOL_ID=<> COGNITO_CLIENT_ID=<> npx sst deploy --stage <stack_name e.g. staging>
 ```
 
 5. **Start the development server**
