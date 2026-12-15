@@ -1167,6 +1167,11 @@ export async function runMultiAgentWorkflow(params: {
     neo4jUser?: string;
     neo4jPassword?: string;
     streamCallback?: StreamCallback;
+    /**
+     * Plan mode: never take the fast path, so the planner that runs after
+     * this workflow (see index.ts) gets the full graph evidence to plan from.
+     */
+    forceFullRoute?: boolean;
 }): Promise<MultiAgentState> {
     if (params.requestId) {
         console.log(`Request ID: ${params.requestId}\nUserQuery: ${params.userQuery}\nChatSessionId: ${params.chatSessionId}\nChatTime: ${params.chatTime}\n`);
@@ -1326,7 +1331,7 @@ export async function runMultiAgentWorkflow(params: {
     // passages are written in the aggregator's file format, so the
     // synthesizer and next turn's follow-up reuse work unchanged.
     let preprocessorDone = false;
-    if (classifyResult.route === "fast") {
+    if (classifyResult.route === "fast" && !params.forceFullRoute) {
         await params.streamCallback?.({
             type: "node_complete",
             node: "classify",

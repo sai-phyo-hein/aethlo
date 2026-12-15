@@ -34,6 +34,12 @@ export interface ChatRequest {
    * Built by buildCompactHistory in chat-section.
    */
   history?: ChatTurn[];
+  /**
+   * "ask" (default): step-by-step answers. "plan": the full pipeline plus a
+   * planner step that streams back a CommunityPlan (plan_start, then plan or
+   * plan_error chunks after the response chunk).
+   */
+  mode?: "ask" | "plan";
 }
 
 export interface ChatResponse {
@@ -54,6 +60,10 @@ export interface ChatTurnRow {
   chatTime: string;
   userInput: string;
   aiAnswer: string;
+  /** "ask" | "plan"; absent on turns from before chat modes existed. */
+  mode?: string;
+  /** The plan built on a Plan-mode turn (a CommunityPlan). */
+  plan?: unknown;
 }
 
 /**

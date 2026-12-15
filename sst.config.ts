@@ -56,7 +56,8 @@ export default $config({
       handler: "packages/kg-reasoning/index.handler",
       streaming: true,
       url,
-      timeout: "3 minutes",
+      // Plan mode adds a planner step after the full pipeline.
+      timeout: "5 minutes",
       // Grants the function DynamoDB access to chatTable and links its name.
       link: [chatTable],
       environment: {
@@ -65,6 +66,8 @@ export default $config({
         ORCHESTRATOR_MODEL: "openai/gpt-4.1-mini",
         WORKER_MODEL: "openai/gpt-4.1-mini",
         SYNTHESIZER_MODEL: "openai/gpt-4.1-mini",
+        // Builds the action plan in Plan mode (packages/kg-reasoning/agents/planner.ts).
+        PLANNER_MODEL: "openai/gpt-4.1",
         OPENAI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
         EVIDENCE_EMBEDDING_MODEL: "openai/text-embedding-3-large",
         SOURCE_DOC_BUCKET: "cmu-ci-documents",

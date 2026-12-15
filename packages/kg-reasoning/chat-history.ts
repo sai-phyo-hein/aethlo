@@ -45,6 +45,10 @@ export interface ChatTurnRow {
     // (or a later turn's classify step) can see what's actually
     // available to reference.
     aggregatedS3Path?: string;
+    // "ask" | "plan"; absent on turns from before chat modes existed.
+    mode?: string;
+    // The plan built on a Plan-mode turn (see agents/planner.ts), parsed.
+    plan?: unknown;
 }
 
 export interface SessionMeta {
@@ -63,6 +67,16 @@ const CORS_HEADERS = {
     // response. Verified live: OPTIONS is clean (the layer short-circuits it),
     // but POST carried two access-control-allow-origin:* lines before this fix.
 };
+
+/** A Plan-mode turn's stored plan (JSON string), parsed; undefined if none. */
+function parsePlanJson(v: unknown): unknown {
+    if (typeof v !== "string" || !v) return undefined;
+    try {
+        return JSON.parse(v);
+    } catch {
+        return undefined;
+    }
+}
 
 function json(statusCode: number, payload: unknown) {
     return { statusCode, headers: CORS_HEADERS, body: JSON.stringify(payload) };
@@ -210,6 +224,8 @@ export const handler = async (event: FunctionUrlEvent) => {
                     userInput: String(it.userInput ?? ""),
                     aiAnswer: String(it.aiAnswer ?? ""),
                     aggregatedS3Path: it.aggregatedS3Path ? String(it.aggregatedS3Path) : undefined,
+                    mode: it.mode ? String(it.mode) : undefined,
+                    plan: parsePlanJson(it.planJson),
                 }));
             return json(200, { turns });
         }

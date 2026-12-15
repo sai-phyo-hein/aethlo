@@ -7,6 +7,7 @@ import { runMultiAgentWorkflow } from "./workflows/multi-agent-workflow";
 import { resetInvocationCache, getReasoningLLM } from "./utils/model-setup";
 import type { ChatTurn, PreviousTurnContext } from "./workflows/state";
 import { getCaller } from "./auth";
+import { generatePlan, parseStoredPlan, type CommunityPlan } from "./agents/planner";
 
 
 interface CallerEvent {
@@ -97,6 +98,10 @@ interface RawChatRow {
     aggregatedS3Path?: string;
     digestText?: string;
     digestCoversUpToChatTime?: string;
+    // "ask" | "plan" — absent on rows written before chat modes existed (= ask).
+    mode?: string;
+    // Plan-mode turns: the CommunityPlan built on that turn, as a JSON string.
+    planJson?: string;
 }
 
 /**
@@ -322,6 +327,10 @@ export const handler = awslambda.streamifyResponse(
 
         const requestId = body?.request_id || undefined;
         const userMessage = body?.message || "Hello";
+        // Ask (default) answers step by step. Plan runs the full pipeline
+        // (never the fast path) and then the planner, which builds a costed,
+        // priority-ordered action plan shown beside the chat.
+        const mode: "ask" | "plan" = body?.mode === "plan" ? "plan" : "ask";
         // Stable across turns when the client sends it; fallback keeps the
         // write working for callers that don't. Resolved BEFORE history
         // fetch since fetchChatContext needs it as the query key.
@@ -436,6 +445,7 @@ export const handler = awslambda.streamifyResponse(
                 llmModelOrchestrator: orchestratorModel,
                 llmModelWorker: workerModel,
                 llmModelSynthesizer: synthesizerModel,
+                forceFullRoute: mode === "plan",
                 streamCallback: async (event) => {
                     // Stream each node event to the client
                     responseStream.write(JSON.stringify({
@@ -510,6 +520,40 @@ export const handler = awslambda.streamifyResponse(
                 data: { ...productionData, ...debugExtra },
             }) + "\n");
 
+            // Plan mode: build (or revise) the plan AFTER the answer is
+            // streamed, so the user reads the answer while the plan is being
+            // drafted. Skipped when the workflow only asked a clarifying
+            // question: that is an Ask step, and the plan waits for the reply.
+            let plan: CommunityPlan | null = null;
+            if (mode === "plan" && finalState.synthesisQuality !== "clarification" && finalState.finalAnswer) {
+                responseStream.write(JSON.stringify({
+                    type: "plan_start",
+                    requestId: requestId,
+                    chatTime: chatTime,
+                }) + pad + "\n");
+
+                // Revise the latest plan of this session, if there is one.
+                const previousPlan = classifyLookbackRows
+                    .map((r) => parseStoredPlan(r.planJson))
+                    .find((p): p is CommunityPlan => !!p) ?? null;
+
+                plan = await generatePlan({
+                    userQuery: userMessage,
+                    answer: finalState.finalAnswer,
+                    aggregatedFilepath: finalState.aggregatedFilepath,
+                    chatHistory: await chatHistoryPromise,
+                    previousPlan,
+                    llmProvider,
+                    llmModel: process.env.PLANNER_MODEL || synthesizerModel,
+                });
+
+                responseStream.write(JSON.stringify(
+                    plan
+                        ? { type: "plan", requestId: requestId, chatTime: chatTime, plan }
+                        : { type: "plan_error", requestId: requestId, chatTime: chatTime }
+                ) + "\n");
+            }
+
             // Persist the turn to DynamoDB (best-effort). Done after the final
             // response so a DB issue never blocks the answer. Persisted even
             // when the workflow hit an error — the turn is still worth logging.
@@ -537,6 +581,8 @@ export const handler = awslambda.streamifyResponse(
                 filteredEntities: finalState.preprocessor_entity_details || {},
                 filteredPredicates: finalState.preprocessor_predicate_details || {},
                 aiAnswer: finalState.finalAnswer || "",
+                mode,
+                ...(plan ? { planJson: JSON.stringify(plan) } : {}),
                 // Present only when aggregatorNode actually ran and its S3
                 // upload succeeded (see aggregator-store.ts) — absent on a
                 // skipped-retrieval follow-up turn (nothing new was

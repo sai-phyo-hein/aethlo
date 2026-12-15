@@ -3,6 +3,8 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Send } from "lucide-react";
 import { LaserBorder } from "@/components/ui/laser-border";
+import { useChatStore } from "@/store/useChatStore";
+import { ModeToggle } from "./mode-toggle";
 
 /**
  * Text pushed into the input from outside (e.g. a starter card). `nonce`
@@ -45,6 +47,7 @@ export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps)
       else el.setSelectionRange(prefill.text.length, prefill.text.length);
     });
   }, [prefill]);
+  const chatMode = useChatStore((s) => s.chatMode);
 
   const handleSend = () => {
     if (input.trim() && !disabled) {
@@ -62,6 +65,9 @@ export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps)
 
   return (
     <div className="relative max-w-3xl mx-auto w-full">
+      <div className="mb-2">
+        <ModeToggle disabled={disabled} />
+      </div>
       <LaserBorder active={disabled}>
         <div
           className="flex items-end gap-2 rounded-2xl overflow-visible bg-white dark:bg-zinc-800 transition-colors"
@@ -80,7 +86,7 @@ export const ChatInput = ({ onSend, disabled = false, prefill }: ChatInputProps)
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={t("chat.input.placeholder")}
+            placeholder={chatMode === "plan" ? t("mode.placeholder") : t("chat.input.placeholder")}
             rows={1}
             disabled={disabled}
             className="flex-1 resize-none px-4 py-1 bg-transparent focus:outline-none text-sm text-zinc-900 placeholder-zinc-400 dark:text-white dark:placeholder-zinc-500 max-h-32 overflow-y-auto disabled:opacity-50 disabled:cursor-not-allowed"

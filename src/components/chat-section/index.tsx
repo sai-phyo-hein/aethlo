@@ -26,6 +26,8 @@ export const ChatInterface = () => {
   const refreshSessions = useChatStore((s) => s.refreshSessions);
   const chatProcessing = useChatStore((s) => s.chatProcessing);
   const setChatProcessing = useChatStore((s) => s.setChatProcessing);
+  const setPlan = useChatStore((s) => s.setPlan);
+  const setPlanStatus = useChatStore((s) => s.setPlanStatus);
 
   const currentAssistantMessageId = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -50,12 +52,19 @@ export const ChatInterface = () => {
   }, [messages]);
 
   const handleSendMessage = async (content: string) => {
+    // Mode is read at send time: a turn keeps the mode it was sent in.
+    const mode = useChatStore.getState().chatMode;
+    const sessionId = currentSessionId;
+    // Plan chunks only apply if the user is still on the session they came from.
+    const stillOnSession = () => useChatStore.getState().currentSessionId === sessionId;
+
     // Add user message
     const newMessage: Message = {
       id: Date.now().toString(),
       content,
       role: "user",
       timestamp: new Date(),
+      ...(mode === "plan" ? { mode } : {}),
     };
     setMessages((prev) => [...prev, newMessage]);
     setChatProcessing(true);
@@ -70,6 +79,7 @@ export const ChatInterface = () => {
       role: "assistant",
       timestamp: new Date(),
       thinkingSteps: [],
+      ...(mode === "plan" ? { mode } : {}),
     };
     setMessages((prev) => [...prev, assistantMessage]);
 
@@ -82,8 +92,23 @@ export const ChatInterface = () => {
           // is exactly the prior conversation we want.
           requestId: assistantMessageId,
           chatSessionId: currentSessionId,
+          mode,
         },
         (chunk) => {
+          // Plan-mode chunks (after the response chunk) drive the plan panel.
+          if (chunk.type === "plan_start" || chunk.type === "plan" || chunk.type === "plan_error") {
+            if (!stillOnSession()) return;
+            if (chunk.type === "plan_start") setPlanStatus("drafting");
+            else if (chunk.type === "plan_error") setPlanStatus("error");
+            else {
+              setPlan(chunk.plan);
+              // The response chunk already renamed the message to chatTime.
+              setMessages((prev) =>
+                prev.map((m) => (m.id === chunk.chatTime ? { ...m, hasPlan: true } : m))
+              );
+            }
+            return;
+          }
 
           setMessages((prev) =>
             prev.map((msg) => {
@@ -195,6 +220,8 @@ export const ChatInterface = () => {
       currentAssistantMessageId.current = null;
     } finally {
       setChatProcessing(false);
+      // Stream ended (or failed) mid-draft: the plan never came.
+      if (stillOnSession() && useChatStore.getState().planStatus === "drafting") setPlanStatus("error");
       // The backend persists the turn at the end of the stream; refetch so the
       // new/updated session appears in the sidebar. DynamoDB reads are
       // eventually consistent, so it may take ~1s to show up.

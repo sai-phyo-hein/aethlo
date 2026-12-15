@@ -6,6 +6,7 @@ import {
   SessionMeta,
   ChatTurnRow,
 } from "@/services/lambda-chat";
+import { isCommunityPlan, type ChatMode, type CommunityPlan } from "@/types/plan";
 
 export interface ThinkingStep {
   step: string;
@@ -22,7 +23,14 @@ export interface Message {
   timestamp: Date;
   thinking?: string;
   thinkingSteps?: ThinkingStep[];
+  /** Mode the turn was sent in (absent = ask). */
+  mode?: ChatMode;
+  /** Assistant turn that produced a plan: shows a "View plan" link. */
+  hasPlan?: boolean;
 }
+
+/** Where the plan panel stands for the current session. */
+export type PlanStatus = "idle" | "drafting" | "error";
 
 // Greeting has a fixed id ("1") so the language-sync effect in chat-section can
 // find and re-translate it. Content is filled there — the store has no i18n.
@@ -49,16 +57,37 @@ function turnsToMessages(turns: ChatTurnRow[]): Message[] {
       role: "user",
       content: turn.userInput || "",
       timestamp: new Date(turn.chatTime),
+      ...(turn.mode === "plan" ? { mode: "plan" as const } : {}),
     });
     messages.push({
       id: turn.chatTime,
       role: "assistant",
       content: turn.aiAnswer || "(no response)",
       timestamp: new Date(turn.chatTime),
+      ...(turn.mode === "plan" ? { mode: "plan" as const } : {}),
+      ...(isCommunityPlan(turn.plan) ? { hasPlan: true } : {}),
     });
   });
   return messages;
 }
+
+/** The latest plan in a session's turns, if any. */
+function latestPlan(turns: ChatTurnRow[]): CommunityPlan | null {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const p = turns[i].plan;
+    if (isCommunityPlan(p)) return p;
+  }
+  return null;
+}
+
+// Ask is the default for every new or reopened session: Plan costs more, so
+// the user opts in again (with the confirmation) each time.
+const freshPlanState = {
+  chatMode: "ask" as ChatMode,
+  plan: null as CommunityPlan | null,
+  planStatus: "idle" as PlanStatus,
+  planOpen: false,
+};
 
 interface ChatState {
   chatProcessing: boolean;
@@ -85,6 +114,17 @@ interface ChatState {
   evidenceMessageId: string | null;
   openEvidence: (messageId: string) => void;
   closeEvidence: () => void;
+
+  // Ask / Plan mode and the plan panel on the right of the chat.
+  chatMode: ChatMode;
+  setChatMode: (mode: ChatMode) => void;
+  /** Latest plan of the current session (each Plan turn revises it). */
+  plan: CommunityPlan | null;
+  planStatus: PlanStatus;
+  planOpen: boolean;
+  setPlan: (plan: CommunityPlan | null) => void;
+  setPlanStatus: (status: PlanStatus) => void;
+  setPlanOpen: (open: boolean) => void;
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -106,17 +146,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
   isLoadingSession: false,
 
   startNewSession: () =>
-    set({ currentSessionId: crypto.randomUUID(), messages: [buildGreeting()] }),
+    set({ currentSessionId: crypto.randomUUID(), messages: [buildGreeting()], ...freshPlanState }),
 
   selectSession: async (id) => {
     // No-op on reselecting the active session, and discard a stale load if the
     // user clicked away mid-fetch (also covers React StrictMode double-fire).
     if (get().currentSessionId === id) return;
-    set({ currentSessionId: id, isLoadingSession: true });
+    set({ currentSessionId: id, isLoadingSession: true, ...freshPlanState });
     try {
       const turns = await loadChatSession(id);
       if (get().currentSessionId !== id) return; // clicked away
-      set({ messages: turnsToMessages(turns), isLoadingSession: false });
+      const plan = latestPlan(turns);
+      set({
+        messages: turnsToMessages(turns),
+        isLoadingSession: false,
+        plan,
+        planOpen: !!plan,
+      });
     } catch (e) {
       console.error("[ChatStore] Failed to load session:", e);
       if (get().currentSessionId === id) set({ isLoadingSession: false });
@@ -144,6 +190,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             sessions,
             currentSessionId: crypto.randomUUID(),
             messages: [buildGreeting()],
+            ...freshPlanState,
           };
         }
         return { sessions };
@@ -161,9 +208,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isLoadingSession: false,
       chatProcessing: false,
       evidenceMessageId: null,
+      ...freshPlanState,
     }),
 
   evidenceMessageId: null,
   openEvidence: (messageId) => set({ evidenceMessageId: messageId }),
   closeEvidence: () => set({ evidenceMessageId: null }),
+
+  ...freshPlanState,
+  setChatMode: (mode) =>
+    // Switching to Plan opens the panel so the user sees where the plan will
+    // appear; switching back to Ask leaves the panel as it is.
+    set(mode === "plan" ? { chatMode: mode, planOpen: true } : { chatMode: mode }),
+  setPlan: (plan) => set({ plan, planStatus: "idle", ...(plan ? { planOpen: true } : {}) }),
+  setPlanStatus: (planStatus) =>
+    set(planStatus === "drafting" ? { planStatus, planOpen: true } : { planStatus }),
+  setPlanOpen: (planOpen) => set({ planOpen }),
 }));

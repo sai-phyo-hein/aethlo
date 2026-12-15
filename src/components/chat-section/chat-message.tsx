@@ -1,7 +1,8 @@
 import { Message, ThinkingStep } from "./index";
 import { MessageFloatingToolbar } from "./message-floating-toolbar";
 import { NODE_EMOJI, getCookingLabel, getCookingMessage, getCookingSummary } from "./cooking-thinking";
-import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2 } from "lucide-react";
+import { User, Bot, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, ClipboardList } from "lucide-react";
+import { useChatStore } from "@/store/useChatStore";
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
@@ -63,6 +64,7 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
   const { t } = useTranslation();
   const isUser = message.role === "user";
   const [isHovered, setIsHovered] = useState(false);
+  const setPlanOpen = useChatStore((s) => s.setPlanOpen);
 
   // Auto-collapse the thinking block once the real answer arrives, but stay
   // manually toggleable afterwards. A `useEffect` keyed on isAnswered is the
@@ -163,11 +165,26 @@ export const ChatMessage = ({ message }: ChatMessageProps) => {
             </div>
           </div>
         </div>
-        <span className="text-xs mt-1 px-2 text-zinc-500">
+        <span className="text-xs mt-1 px-2 text-zinc-500 flex items-center gap-2">
+          {message.mode === "plan" && (
+            <span className="rounded-full bg-amber-100 px-1.5 py-px text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+              {t("mode.plan")}
+            </span>
+          )}
           {message.timestamp.toLocaleTimeString([], {
             hour: "2-digit",
             minute: "2-digit",
           })}
+          {message.hasPlan && (
+            <button
+              type="button"
+              onClick={() => setPlanOpen(true)}
+              className="flex items-center gap-1 text-amber-600 hover:underline dark:text-amber-400"
+            >
+              <ClipboardList className="h-3 w-3" />
+              {t("plan.view")}
+            </button>
+          )}
         </span>
       </div>
 
