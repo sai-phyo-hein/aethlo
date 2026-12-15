@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Settings, Users } from "lucide-react";
+import { Archive, Settings, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManageUsersDialog } from "@/components/manage-users";
+import { ProjectBackupsDialog } from "@/components/project-backups";
 
 /**
  * Admin-only settings menu at the far right of the top bar. Same look and
@@ -13,6 +14,7 @@ export const AdminSettings = () => {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [manageUsers, setManageUsers] = useState(false);
+  const [backups, setBackups] = useState(false);
   const wrapperRef = useRef<HTMLDivElement>(null);
 
   // Close the dropdown when clicking outside it
@@ -52,10 +54,21 @@ export const AdminSettings = () => {
             <Users className="h-4 w-4" />
             <span className="flex-1">{t("admin.manageUsers")}</span>
           </button>
+          <button
+            onClick={() => {
+              setOpen(false);
+              setBackups(true);
+            }}
+            className="flex items-center gap-2 w-full px-3 py-2 text-sm text-left transition-colors text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+          >
+            <Archive className="h-4 w-4" />
+            <span className="flex-1">{t("backups.menu")}</span>
+          </button>
         </div>
       )}
 
       {manageUsers && <ManageUsersDialog onClose={() => setManageUsers(false)} />}
+      {backups && <ProjectBackupsDialog onClose={() => setBackups(false)} />}
     </div>
   );
 };

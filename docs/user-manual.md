@@ -262,3 +262,4 @@ Admins decide who can sign in. Open **Settings** (the gear in the top bar) and c
 >
 > - You can't change or remove your own account here.
 > - Role changes take effect at the person's next sign-in, within an hour.
+> - **Settings** also has **Project backups**: links to the live app, its source code and the data backups, with a contact address.

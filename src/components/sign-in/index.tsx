@@ -146,11 +146,15 @@ export const SignInPage = ({ onSignedIn, auth = amplifyEmailCodeAuth, codeLength
         <LanguageSwitcher />
       </div>
 
-      <section aria-hidden="true" className="flex items-center justify-center px-6 pt-20 pb-6 md:p-12">
-        <AethloCutoutLogo size="min(92%, 620px)" surface="var(--signin-surface)" />
+      <section className="flex flex-col items-center justify-center gap-6 px-6 pt-20 pb-6 md:p-12">
+        <div aria-hidden="true" className="flex w-full justify-center">
+          <AethloCutoutLogo size="min(92%, 620px)" surface="var(--signin-surface)" />
+        </div>
+        {/* What Aethlo is: under the logo on wide screens */}
+        <AboutAethlo className="hidden md:block" />
       </section>
 
-      <section className="flex items-center justify-center px-5 pb-12 md:p-10">
+      <section className="flex flex-col items-center justify-center px-5 pb-12 md:p-10">
         <div className="w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-8 shadow-sm dark:border-zinc-700 dark:bg-zinc-800">
           {step === "email" ? (
             <form onSubmit={send} noValidate className="flex flex-col gap-3">
@@ -246,7 +250,26 @@ export const SignInPage = ({ onSignedIn, auth = amplifyEmailCodeAuth, codeLength
             </form>
           )}
         </div>
+        {/* phones: below the card, so the card stays near the top */}
+        <AboutAethlo className="mt-8 md:hidden" />
       </section>
+    </div>
+  );
+};
+
+/** A few lines on what Aethlo is, for first-time visitors. */
+const AboutAethlo = ({ className = "" }: { className?: string }) => {
+  const { t } = useTranslation();
+  const prefix = "font-semibold not-italic text-[#3a9a85] dark:text-[#5cc4ad]";
+  return (
+    <div className={`w-full max-w-xl text-center md:text-left ${className}`}>
+      <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">{t("auth.about.title")}</h2>
+      <p className="mt-1.5 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">{t("auth.about.body")}</p>
+      <p className="mt-2 text-xs italic leading-relaxed text-zinc-500 dark:text-zinc-400">
+        <strong className={prefix}>Aeth-</strong> {t("auth.about.aeth")}
+        {" · "}
+        <strong className={prefix}>-lo</strong> {t("auth.about.lo")}
+      </p>
     </div>
   );
 };

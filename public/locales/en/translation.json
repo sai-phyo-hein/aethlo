@@ -425,6 +425,12 @@
     "otherEmail": "Use a different email",
     "darkMode": "Switch to dark mode",
     "lightMode": "Switch to light mode",
+    "about": {
+      "title": "What is Aethlo?",
+      "body": "Aethlo is an AI assistant for community development. It reads village reports and survey data, links what they say in a knowledge graph, and answers your questions about each community's problems, causes and resources, showing the evidence behind every answer. In Plan mode it drafts costed, priority-ordered action plans you can edit and download.",
+      "aeth": "the connecting network of knowledge",
+      "lo": "logic, structured reasoning and recorded wisdom"
+    },
     "errors": {
       "InvalidEmail": "Enter a valid email address.",
       "UserNotFoundException": "This email isn't registered for Aethlo. Ask your admin for access.",
@@ -620,6 +626,36 @@
       "low": "Low"
     },
     "disclaimer": "Costs and timelines are estimates from the available data. Check them with the community and local suppliers before committing a budget."
+  },
+  "backups": {
+    "menu": "Project backups",
+    "title": "Project backups",
+    "close": "Close",
+    "intro": "Everything needed to run, rebuild or restore Aethlo: the live app, its source code and backups of its data.",
+    "application": "Application",
+    "appLink": "Aethlo (live app)",
+    "nameAeth": "represents the ambient network, semantic space, or connective substrate",
+    "nameLo": "logic, knowledge, structured reason, recorded wisdom, and the central point",
+    "sourceCode": "Source code",
+    "repos": {
+      "app": {
+        "title": "Application: frontend + backend",
+        "hint": "Amplify + SST Lambda (Node.js)"
+      },
+      "processing": {
+        "title": "Document processing",
+        "hint": "Python: turns the documents into the knowledge graph"
+      },
+      "keepAlive": {
+        "title": "Keep the databases alive",
+        "hint": "GitHub Action: a daily job for Neo4j and Qdrant"
+      }
+    },
+    "dataBackups": "Data backups",
+    "dataset": "Hugging Face dataset",
+    "datasetHint": "Backups of the databases. Access must be requested.",
+    "gated": "Gated",
+    "contact": "Contact:"
   },
   "manual": {
     "open": "User manual",
@@ -819,7 +855,8 @@
         ],
         "tips": [
           "You can't change or remove your own account here.",
-          "Role changes take effect at the person's next sign-in, within an hour."
+          "Role changes take effect at the person's next sign-in, within an hour.",
+          "**Settings** also has **Project backups**: links to the live app, its source code and the data backups, with a contact address."
         ],
         "captions": [
           "The Manage users window. Email addresses are hidden in this picture.",
