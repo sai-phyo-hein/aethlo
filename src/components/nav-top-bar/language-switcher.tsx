@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Check, Globe } from "lucide-react";
-import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "@/i18n";
+import { SUPPORTED_LANGUAGES, saveLanguageChoice, type SupportedLanguage } from "@/i18n";
 
 // Flag emoji per supported language
 const FLAGS: Record<SupportedLanguage, string> = {
@@ -30,7 +30,7 @@ export const LanguageSwitcher = () => {
   }, [open]);
 
   const select = (lng: SupportedLanguage) => {
-    i18n.changeLanguage(lng);
+    saveLanguageChoice(lng);
     setOpen(false);
   };
 
