@@ -27,6 +27,8 @@ interface SignInPageProps {
   resendAfter?: number;
   /** Optional small line under the email form (already translated). */
   footnote?: string;
+  /** Optional note above the email form, e.g. why the last session ended (already translated). */
+  notice?: string;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -40,7 +42,7 @@ const inputClass =
   "dark:border-zinc-700 dark:bg-zinc-900 dark:text-white dark:placeholder-zinc-500";
 const primaryButton = "h-11 w-full rounded-xl bg-[#4bb09a] hover:bg-[#3d9684] text-white disabled:bg-zinc-400 dark:disabled:bg-zinc-600";
 
-export const SignInPage = ({ onSignedIn, auth = amplifyEmailCodeAuth, codeLength, resendAfter = 30, footnote }: SignInPageProps) => {
+export const SignInPage = ({ onSignedIn, auth = amplifyEmailCodeAuth, codeLength, resendAfter = 30, footnote, notice }: SignInPageProps) => {
   const { t } = useTranslation();
   const { theme, toggleTheme } = useTheme();
 
@@ -161,6 +163,14 @@ export const SignInPage = ({ onSignedIn, auth = amplifyEmailCodeAuth, codeLength
             <form onSubmit={send} noValidate className="flex flex-col gap-3">
               <h1 className="text-2xl font-bold">{t("auth.welcome")}</h1>
               <p className="mb-2 text-sm text-zinc-500 dark:text-zinc-400">{t("auth.intro")}</p>
+              {notice && (
+                <p
+                  role="status"
+                  className="mb-1 rounded-xl border border-[#4bb09a]/40 bg-[#4bb09a]/10 px-3 py-2 text-sm text-zinc-700 dark:text-zinc-200"
+                >
+                  {notice}
+                </p>
+              )}
               <label htmlFor="signin-email" className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
                 {t("auth.email")}
               </label>

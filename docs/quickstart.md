@@ -43,8 +43,23 @@ If the app builds on Amplify Hosting, add `VITE_USER_POOL_ID` and `VITE_USER_POO
 ## The dirty part
 
 - **SES stays in its sandbox.** Codes only reach verified addresses. Adding someone in Manage Users sends them an SES verification link; they can sign in once they click it. To drop this step, request SES production access (manual.md, section 1b).
-- No deletion protection, default token lifetimes, no custom password policy (no one uses passwords anyway).
+- No deletion protection, no custom password policy (no one uses passwords anyway).
 - Old chats from before sign-in are hidden. Manual section 11c shows how to give them to one user, if you care.
+
+## How long a sign-in lasts
+
+- **30 minutes idle:** with no clicks, keys, touches or scrolling in any Aethlo tab, the app warns for one minute, then signs out.
+- **8 hours at most:** from the moment the code was entered, however active. The refresh token lasts 8 hours (Cognito's default was 30 days, which is why people stayed signed in) and ID/access tokens 15 minutes. The Lambdas also refuse tokens from a sign-in older than 8 hours.
+- **Log out** revokes the refresh token, and signs out every open tab of that browser. Turning a user off in Manage Users signs them out everywhere within 15 minutes.
+
+`quickstart.sh` sets the token lifetimes. For a pool that is already set up, run only this, then redeploy the backend and rebuild the web app:
+
+```bash
+. ./.env.local
+USER_POOL_ID="$VITE_USER_POOL_ID" CLIENT_ID="$VITE_USER_POOL_CLIENT_ID" AWS_PROFILE=default-aethlo bash docs/session-limits.sh
+```
+
+To change the limits, edit `IDLE_TIMEOUT_MS` and `MAX_SESSION_MS` in `src/components/sign-in/session-policy.ts`, `RefreshTokenValidity` in `docs/session-limits.sh`, and `SESSION_MAX_HOURS` (default 8) for the Lambdas, together. Cognito won't go below 1 hour for the refresh token.
 
 ## If something fails
 

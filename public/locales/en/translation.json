@@ -527,6 +527,17 @@
     "signOut": "Log out",
     "signingOut": "Logging out…"
   },
+  "session": {
+    "idleTitle": "Still there?",
+    "idleBody_one": "For your security, you'll be signed out in {{count}} second because there has been no activity. Your chats are saved.",
+    "idleBody_other": "For your security, you'll be signed out in {{count}} seconds because there has been no activity. Your chats are saved.",
+    "expiringTitle": "Your session is ending",
+    "expiringBody_one": "You've been signed in for {{hours}} hours. For your security, you'll be signed out in {{count}} second. Sign in again with a new code to continue.",
+    "expiringBody_other": "You've been signed in for {{hours}} hours. For your security, you'll be signed out in {{count}} seconds. Sign in again with a new code to continue.",
+    "stay": "Stay signed in",
+    "signedOutIdle": "You were signed out after {{minutes}} minutes without activity. Sign in again to continue.",
+    "signedOutExpired": "Your session ended after {{hours}} hours. Sign in again to continue."
+  },
   "mode": {
     "label": "Chat mode",
     "ask": "Ask",
@@ -840,7 +851,8 @@
         ],
         "tips": [
           "Hover over a button to see its name.",
-          "Log out on shared computers. Your chats stay saved for next time."
+          "Log out on shared computers. Your chats stay saved for next time.",
+          "Aethlo signs you out by itself after 30 minutes without activity (it asks a minute before), and 8 hours after you signed in. Sign in again with a new code to carry on."
         ]
       },
       "phone": {

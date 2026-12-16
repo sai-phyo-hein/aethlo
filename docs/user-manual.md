@@ -226,6 +226,7 @@ The buttons on the right of the top bar change how Aethlo looks and let you sign
 >
 > - Hover over a button to see its name.
 > - Log out on shared computers. Your chats stay saved for next time.
+> - Aethlo signs you out by itself after 30 minutes without activity (it asks a minute before), and 8 hours after you signed in. Sign in again with a new code to carry on.
 
 <a id="12"></a>
 ## 12. On a phone

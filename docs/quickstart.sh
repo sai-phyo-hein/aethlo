@@ -97,6 +97,9 @@ if [ -z "$CLIENT_ID" ] || [ "$CLIENT_ID" = None ]; then
     --query UserPoolClient.ClientId --output text)
   echo "Created client $CLIENT_ID"
 fi
+# Sign-in lifetime: tokens 15 minutes, a sign-in renewable for 8 hours at most
+# (Cognito's default is 30 days). Also fixes clients made by older versions.
+USER_POOL_ID="$USER_POOL_ID" CLIENT_ID="$CLIENT_ID" bash docs/session-limits.sh
 
 aws cognito-idp get-group --user-pool-id "$USER_POOL_ID" --group-name admins >/dev/null 2>&1 \
   || aws cognito-idp create-group --user-pool-id "$USER_POOL_ID" --group-name admins >/dev/null
