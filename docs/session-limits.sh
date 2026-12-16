@@ -27,8 +27,15 @@ node -e '
   const fs = require("fs");
   const f = process.argv[1];
   const c = JSON.parse(fs.readFileSync(f, "utf8"));
-  // read-only fields describe returns but update refuses
-  for (const k of ["ClientSecret", "CreationDate", "LastModifiedDate"]) delete c[k];
+  // Keep only what update-user-pool-client accepts: describe also returns
+  // read-only fields (ClientSecret, CreationDate, ClientType, ...) it refuses.
+  const allowed = ["UserPoolId", "ClientId", "ClientName", "RefreshTokenValidity", "AccessTokenValidity",
+    "IdTokenValidity", "TokenValidityUnits", "ReadAttributes", "WriteAttributes", "ExplicitAuthFlows",
+    "SupportedIdentityProviders", "CallbackURLs", "LogoutURLs", "DefaultRedirectURI", "AllowedOAuthFlows",
+    "AllowedOAuthScopes", "AllowedOAuthFlowsUserPoolClient", "AnalyticsConfiguration",
+    "PreventUserExistenceErrors", "EnableTokenRevocation", "EnablePropagateAdditionalUserContextData",
+    "AuthSessionValidity", "RefreshTokenRotation"];
+  for (const k of Object.keys(c)) if (!allowed.includes(k)) delete c[k];
   Object.assign(c, {
     AccessTokenValidity: 15,
     IdTokenValidity: 15,
