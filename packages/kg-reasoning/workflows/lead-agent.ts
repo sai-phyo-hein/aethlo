@@ -8,6 +8,11 @@
  * analysis, read the previous findings, ask the user to clarify. It calls
  * them in as many steps as it needs, within limits, then writes the answer.
  *
+ * The knowledge graph contributes in two ways: every passage search (the
+ * lead's and each worker's) also looks up the relationships around what it
+ * found (graph-facts.ts, fast, no model involved, not the model's choice),
+ * and graph_analysis runs the full graph pipeline when the lead asks for it.
+ *
  * Limits (LEAD_LIMITS): planning steps, passage searches, worker rounds and
  * graph analyses per answer, and how many village workers run at once.
  * The limits never drop a village: every village the lead asks for gets
@@ -25,6 +30,7 @@ import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage }
 import { mapLimit } from "../agents/coverage";
 import { formatCommunityLabel, type CommunityLocation } from "../agents/location-resolver";
 import { splitByCommunity } from "../agents/aggregator";
+import type { GraphFacts, GraphFactsLookup } from "./graph-facts";
 import { contentText, displayName, stripLeadingHeading, withRetry } from "../agents/synthesizer";
 
 // ---------------------------------------------------------------------------
@@ -48,6 +54,8 @@ export function leadLimits() {
         concurrency: envInt("LEAD_WORKER_CONCURRENCY", 6),
         /** graph_analysis calls per answer (each is the full graph pipeline). */
         graph: envInt("LEAD_MAX_GRAPH", 2, 0),
+        /** Relationships looked up per village with each search; 0 turns the lookup off. */
+        graphFacts: envInt("LEAD_GRAPH_FACTS", 25, 0),
         /** Passages each village worker reads. */
         passagesPerVillage: envInt("LEAD_PASSAGES_PER_VILLAGE", 6),
     };
@@ -82,6 +90,8 @@ export interface LeadDeps {
     worker: LeadModel;
     /** Passages for a query, all villages or only the given ones. */
     search(query: string, communityIds: string[] | undefined, limit: number): Promise<Passage[]>;
+    /** Knowledge-graph relationships around the given passages. */
+    graphFacts?: GraphFactsLookup;
     /** The full graph pipeline; aggregated content in COMMUNITY_START/END format. */
     graph?(question: string): Promise<{ content: string; filepath: string | null } | null>;
     /** The previous turn's findings file content. */
@@ -101,7 +111,18 @@ export interface LeadResult {
     /** Villages that got a worker, by id. */
     workedVillages: string[];
     graphFilepath: string | null;
-    usage: { steps: number; searches: number; workerRounds: number; workers: number; graph: number };
+    usage: {
+        steps: number;
+        searches: number;
+        workerRounds: number;
+        workers: number;
+        /** graph_analysis runs, and how many of them returned findings. */
+        graph: number;
+        graphWithFindings: number;
+        /** Automatic graph lookups, and the distinct relationships they found. */
+        graphLookups: number;
+        graphFacts: number;
+    };
 }
 
 interface Village {
@@ -149,6 +170,7 @@ function leadSystemPrompt(params: {
     locations: CommunityLocation[];
     limits: LeadLimits;
     hasGraph: boolean;
+    hasGraphFacts: boolean;
     hasPrevious: boolean;
     mustGather: boolean;
 }): string {
@@ -159,7 +181,7 @@ function leadSystemPrompt(params: {
 
 1. **Community registry** (below): the complete, authoritative list of the ${villages.length} communities in the knowledge base, with their moo (หมู่), sub-district (ตำบล), district (อำเภอ) and province (จังหวัด). Use it directly for anything about the set of communities: how many there are, their names, where they are, which ones are in a given ตำบล. Never estimate those from passages.
 2. **Source passages**: survey and interview documents for each village (mostly Thai), split into passages and searchable by meaning in Thai or English. Every passage belongs to one village. Best for concrete facts: problems, needs, resources, numbers, groups, projects, quotes.
-3. **Knowledge graph**${params.hasGraph ? "" : " (not available for this answer)"}: entities and relationships extracted from the passages, typed into groups (${GRAPH_LABEL_GROUPS}). Best for connections: causes and effects, who does what with whom, which groups/funds/projects link to which problems, patterns that span villages. It is slower than a passage search.
+3. **Knowledge graph**${params.hasGraph || params.hasGraphFacts ? "" : " (not available for this answer)"}: entities and relationships extracted from the passages, typed into groups (${GRAPH_LABEL_GROUPS}). Best for connections: causes and effects, who does what with whom, which groups/funds/projects link to which problems, patterns that span villages.${params.hasGraphFacts ? " Every passage search and every village worker already gets the relationships around what it found (listed as \"Known relationships\"); use them to explain why things happen and what they are connected to, not only what the passages say." : ""}${params.hasGraph ? " graph_analysis goes further, following connections beyond the passages; it is slower." : ""}
 ${params.hasPrevious ? "4. **Previous findings**: what was gathered for the previous question in this conversation. Read it for a follow-up instead of searching again.\n" : ""}
 ## Community registry (${villages.length} communities; refer to them by Key in tool calls)
 
@@ -169,7 +191,7 @@ ${catalogTable(villages, params.locations)}
 
 - **search_passages**: a quick look at the best passages, across all villages or only some. Use it to scout, to check a fact, or to answer a question about one or two villages.
 - **spawn_village_workers**: one worker per village, each with its own search and its own report on the task you give. Use it whenever the answer needs several villages covered properly (comparisons, "which villages…", anything about a ตำบล or all villages). List EVERY village the question is about (or "ALL"); none is skipped, extra villages simply wait their turn. Their full reports are shown to the reader after your final answer; you see a shortened copy.
-${params.hasGraph ? "- **graph_analysis**: runs the knowledge-graph analysis for a question and returns its findings, grouped by village. Use it for relationships and causes, or when passages are not enough.\n" : ""}${params.hasPrevious ? "- **read_previous_findings**: the findings gathered for the previous question.\n" : ""}- **suggest_follow_ups**: 2-4 follow-up questions shown to the user as buttons under your answer; one click asks it. Free (does not use up a round); call it in the same round as other tools or just before your reply.
+${params.hasGraph ? "- **graph_analysis**: runs the knowledge-graph analysis for a question and returns its findings, grouped by village. Use it when the question is ABOUT connections: why something happens, what it leads to, who works with or depends on whom, or what links several villages. When you also need village workers, call it before them or in the same round: its findings are passed to the workers.\n" : ""}${params.hasPrevious ? "- **read_previous_findings**: the findings gathered for the previous question.\n" : ""}- **suggest_follow_ups**: 2-4 follow-up questions shown to the user as buttons under your answer; one click asks it. Free (does not use up a round); call it in the same round as other tools or just before your reply.
 - **ask_clarifying_question**: a LAST resort, with 2-4 clickable options. Only when the message cannot be read as any question about the communities (e.g. it refers to something you cannot see). Never for a short or broad request: answer it as described below.
 
 ## Limits for this answer
@@ -182,7 +204,7 @@ At most ${limits.steps} rounds of tool calls, ${limits.searches} passage searche
 - **Broad questions** (no specific problem, or "all villages" in general terms, without explicitly asking to cover every village one by one): give a SHORT overview that costs little and reads in about a minute: the registry facts that matter, and the main themes from ONE search across all villages, naming which villages each theme shows up in. Do NOT send workers to every village for this. Then call suggest_follow_ups with 3-4 focused questions, each about ONE specific problem in a SMALL set of 2-4 named villages where your search showed it (shape: "Compare <a problem you found> in <village> หมู่ <n>, <village> หมู่ <n> and <village> หมู่ <n>, and what could fix it").
 - Every theme, number, village and follow-up you mention must come from what the tools returned or from the registry in this conversation. Never use example topics from these instructions, and never fill gaps with what villages "usually" face. If the search found little, say so and keep the overview short. End your reply with one short line saying a focused question gives a deeper answer that is quicker to read.
 - **Explicit every-village requests** ("compare all villages", "each village's …", "list the problems of every หมู่"): do what was asked: village workers for every village.
-- **Focused questions** (a specific problem, a few villages): go deep; it is fine to spend more here (village workers for those villages, graph analysis for causes).
+- **Focused questions** (a specific problem, a few villages): go deep; it is fine to spend more here (village workers for those villages${params.hasGraph ? "; add graph_analysis when it asks about causes, effects or connections, or what could fix a problem" : ""}).
 - After a deep answer, you may also suggest 2-3 natural next questions with suggest_follow_ups.
 - Decide first what the question needs. Registry-only questions need no tools. A question about one village usually needs one search. A question about several villages needs village workers for all of them.
 - ${params.mustGather ? "Plan mode: the answer will be turned into a community plan, so ALWAYS gather evidence (village workers or graph analysis) before answering, even for a broad question." : "Do not gather more than the question needs."}
@@ -260,9 +282,10 @@ export function leadTools(opts: { hasGraph: boolean; hasPrevious: boolean }) {
 const NO_INFO = "NO_RELEVANT_INFORMATION";
 const isNoInfo = (t: string) => t.replace(/[\s*_`.]/g, "").toUpperCase() === NO_INFO.replace(/_/g, "");
 
-const VILLAGE_WORKER_SYSTEM_PROMPT = `You are one of several workers, each covering ONE village. You get a task from the lead analyst and the passages (and, when available, knowledge-graph findings) for your village. Write your village's complete report on the task; it is shown to the reader word for word under your village's name.
+const VILLAGE_WORKER_SYSTEM_PROMPT = `You are one of several workers, each covering ONE village. You get a task from the lead analyst and the passages (and, when available, known relationships and knowledge-graph findings) for your village. Write your village's complete report on the task; it is shown to the reader word for word under your village's name.
 
 - Cover every aspect the task asks about. For each: what the situation or problem is, who is affected, causes and specifics (places, groups, numbers, dates, amounts), and what is already being done, when the material says so.
+- Known relationships are links (thing → relation → thing) taken from this village's documents. Use the ones that matter to the task to explain causes, effects and who is involved, in ordinary sentences; ignore the rest. If one conflicts with a passage, trust the passage.
 - If the material has nothing on one aspect, say so in one line for that aspect.
 - If the material has NOTHING relevant to the task at all, reply with exactly NO_RELEVANT_INFORMATION and nothing else.
 - State only what your village's material says. Do not guess about other villages or about how many villages exist.
@@ -273,8 +296,13 @@ function passagesBlock(passages: Passage[]): string {
     return passages.map((p, i) => `[${i + 1}] ${p.text.trim()}`).join("\n\n");
 }
 
+function factsBlock(facts: string[]): string {
+    return facts.map((f) => `- ${f}`).join("\n");
+}
+
 async function runVillageWorker(params: {
     deps: LeadDeps;
+    lookupFacts: (passages: Passage[], perVillage: number) => Promise<GraphFacts>;
     village: Village;
     task: string;
     question: string;
@@ -289,8 +317,10 @@ async function runVillageWorker(params: {
     } catch (e) {
         console.warn(`[Lead] Search failed for ${village.id}: ${e}`);
     }
+    const facts = (await params.lookupFacts(passages, params.limits.graphFacts)).get(village.id) ?? [];
     const material = [
         passages.length ? `### Passages\n\n${passagesBlock(passages)}` : "",
+        facts.length ? `### Known relationships\n\n${factsBlock(facts)}` : "",
         params.graphSection ? `### Knowledge-graph findings\n\n${params.graphSection.slice(0, 20000)}` : "",
     ].filter(Boolean).join("\n\n");
     if (!material) return { report: NO_INFO, passages };
@@ -368,18 +398,19 @@ export async function runLeadAgent(params: {
     const thai = /[฀-๿]/.test(question);
     const language = thai ? "Thai" : "English";
     const hasGraph = !!deps.graph && limits.graph > 0;
+    const hasGraphFacts = !!deps.graphFacts && limits.graphFacts > 0;
     const hasPrevious = !!deps.loadPrevious;
 
-    const usage = { steps: 0, searches: 0, workerRounds: 0, workers: 0, graph: 0 };
-    const gathered: Record<string, { passages: Passage[]; reports: string[]; graph: string[] }> = {};
-    const slot = (cid: string) => (gathered[cid] ||= { passages: [], reports: [], graph: [] });
+    const usage = { steps: 0, searches: 0, workerRounds: 0, workers: 0, graph: 0, graphWithFindings: 0, graphLookups: 0, graphFacts: 0 };
+    const gathered: Gathered = {};
+    const slot = (cid: string) => (gathered[cid] ||= { passages: [], reports: [], graph: [], facts: [] });
     const reports = new Map<string, string>(); // village id -> latest report
     let graphFilepath: string | null = null;
     let graphContent = "";
 
     const messages: BaseMessage[] = [
         new SystemMessage({
-            content: leadSystemPrompt({ villages, locations: params.locations, limits, hasGraph, hasPrevious, mustGather: !!params.mustGather }),
+            content: leadSystemPrompt({ villages, locations: params.locations, limits, hasGraph, hasGraphFacts, hasPrevious, mustGather: !!params.mustGather }),
         }),
         new HumanMessage({
             content: `${params.history ? `**Conversation so far:**\n${params.history}\n\n` : ""}**Question:** ${question}`,
@@ -387,6 +418,25 @@ export async function runLeadAgent(params: {
     ];
 
     const nameOf = (cid: string) => byId.get(cid)?.name ?? displayName(cid, labels);
+
+    /** The relationships around these passages; kept for the findings file and the usage counts. */
+    async function lookupFacts(passages: Passage[], perVillage: number): Promise<GraphFacts> {
+        if (!hasGraphFacts || !passages.length) return new Map();
+        usage.graphLookups++;
+        const found = await deps.graphFacts!(passages, perVillage).catch((e): GraphFacts => {
+            console.warn(`[Lead] Graph lookup failed: ${e}`);
+            return new Map();
+        });
+        for (const [cid, lines] of found) {
+            const known = slot(cid).facts;
+            for (const line of lines) {
+                if (known.includes(line)) continue;
+                known.push(line);
+                usage.graphFacts++;
+            }
+        }
+        return found;
+    }
 
     async function callTool(name: string, args: Record<string, unknown>): Promise<string> {
         switch (name) {
@@ -403,11 +453,18 @@ export async function runLeadAgent(params: {
                     return [] as Passage[];
                 });
                 for (const p of found) slot(p.community_id).passages.push(p);
+                // Few villages: more relationships each; many: a handful each.
+                const villagesFound = new Set(found.map((p) => p.community_id)).size;
+                const facts = await lookupFacts(found, Math.min(limits.graphFacts, Math.max(5, Math.floor(40 / Math.max(1, villagesFound)))));
                 await emit({ type: "node_complete", node: "search", message: `Found ${found.length} passages`, details: { passages: found.length } });
                 if (!found.length) return "No passages found." + (unknown.length ? ` Unknown village keys: ${unknown.join(", ")}.` : "");
                 return (
                     (unknown.length ? `Unknown village keys ignored: ${unknown.join(", ")}.\n\n` : "") +
-                    found.map((p, i) => `[${i + 1}] (${nameOf(p.community_id)}) ${clip(p.text.trim(), 1500)}`).join("\n\n")
+                    found.map((p, i) => `[${i + 1}] (${nameOf(p.community_id)}) ${clip(p.text.trim(), 1500)}`).join("\n\n") +
+                    (facts.size
+                        ? `\n\nKnown relationships (from the knowledge graph):\n\n` +
+                          [...facts].map(([cid, lines]) => `(${nameOf(cid)})\n${factsBlock(lines)}`).join("\n\n")
+                        : "")
                 );
             }
 
@@ -428,7 +485,7 @@ export async function runLeadAgent(params: {
                 const graphSections = graphContent ? new Map(splitByCommunity(graphContent)) : new Map<string, string>();
                 const results = await mapLimit(picked, limits.concurrency, async (village) => {
                     await stopPoint();
-                    const r = await runVillageWorker({ deps, village, task, question, language, graphSection: graphSections.get(village.id), limits });
+                    const r = await runVillageWorker({ deps, lookupFacts, village, task, question, language, graphSection: graphSections.get(village.id), limits });
                     done++;
                     await emit({ type: "node_progress", node: "village_workers", message: `${done}/${picked.length} villages done`, details: { done, total: picked.length } });
                     return r;
@@ -472,6 +529,7 @@ export async function runLeadAgent(params: {
                     return null;
                 });
                 if (!out?.content) return "The graph analysis found nothing for this question.";
+                usage.graphWithFindings++;
                 graphContent = graphContent ? `${graphContent}\n\n${out.content}` : out.content;
                 if (out.filepath) graphFilepath = out.filepath;
                 const sections = splitByCommunity(out.content);
@@ -554,11 +612,14 @@ export async function runLeadAgent(params: {
         });
         messages.push(new AIMessage({ content: text, tool_calls: [...calls, ...suggestCalls].map((c, i) => ({ id: c.id || `call_${step}_${i}`, name: c.name, args: c.args ?? {} })) }));
         suggestCalls.forEach((c, i) => messages.push(new ToolMessage({ tool_call_id: c.id || `call_${step}_${calls.length + i}`, content: "Saved." })));
-        for (const [i, c] of calls.entries()) {
+        // Graph analysis first, so workers called in the same round get its findings.
+        const results: string[] = [];
+        const order = [...calls.keys()].sort((a, b) => Number(calls[b].name === "graph_analysis") - Number(calls[a].name === "graph_analysis"));
+        for (const i of order) {
             await stopPoint();
-            const result = await callTool(c.name, c.args ?? {});
-            messages.push(new ToolMessage({ tool_call_id: c.id || `call_${step}_${i}`, content: result }));
+            results[i] = await callTool(calls[i].name, calls[i].args ?? {});
         }
+        calls.forEach((c, i) => messages.push(new ToolMessage({ tool_call_id: c.id || `call_${step}_${i}`, content: results[i] })));
     }
 
     // Village workers ran: the lead's reply is the opening; every report
@@ -593,15 +654,18 @@ export async function runLeadAgent(params: {
     };
 }
 
+/** What was gathered for each village, by id. */
+type Gathered = Record<string, { passages: Passage[]; reports: string[]; graph: string[]; facts: string[] }>;
+
 /** Everything gathered, in the aggregator's file format (one block per village). */
 export function findingsFile(
     question: string,
-    gathered: Record<string, { passages: Passage[]; reports: string[]; graph: string[] }>,
+    gathered: Gathered,
     labels: Record<string, string>
 ): string {
     const ids = Object.keys(gathered).filter((cid) => {
         const g = gathered[cid];
-        return g.passages.length || g.reports.length || g.graph.length;
+        return g.passages.length || g.reports.length || g.graph.length || g.facts.length;
     });
     if (!ids.length) return "";
     const lines: string[] = [`# Findings for: ${question}\n`];
@@ -612,6 +676,7 @@ export function findingsFile(
         lines.push(label && label !== cid ? `# ${label} (internal id: ${cid})\n` : `# ${cid}\n`);
         if (g.reports.length) lines.push("## village report\n", ...g.reports.map((r) => r.trim() + "\n"));
         if (g.graph.length) lines.push("## knowledge-graph findings\n", ...g.graph.map((t) => t.trim() + "\n"));
+        if (g.facts.length) lines.push("## relationships\n", factsBlock(g.facts), "");
         if (g.passages.length) {
             const seen = new Set<string>();
             lines.push("## relevant content (source passages)\n");

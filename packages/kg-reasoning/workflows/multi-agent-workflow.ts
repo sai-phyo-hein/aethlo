@@ -25,6 +25,7 @@ import { uploadAggregatedFile, fetchAggregatedFile } from "../agents/tools/aggre
 import { getReasoningLLM } from "../utils/model-setup";
 import { StopRequestedError } from "./stop";
 import { cleanOptions, leadAgentEnabled, leadLimits, leadTools, runLeadAgent } from "./lead-agent";
+import { createGraphFactsLookup } from "./graph-facts";
 import { searchPassagesLive } from "./lead-deps";
 import { formatChatHistory, trimChatHistory } from "../agents/synthesizer";
 import {
@@ -1614,6 +1615,8 @@ async function runLeadPath(
 
     // The graph analysis is the existing pipeline up to the aggregator.
     const graph = async (question: string) => {
+        // Start clean, so a second analysis does not repeat the first one's results.
+        state = { ...state, strategies: [], markdownFiles: [], aggregatedFilepath: null };
         state = await preprocessorNode(state, params.streamCallback, question, { route: "full" });
         await stopPoint();
         state = await orchestratorNode(state, params.streamCallback);
@@ -1645,6 +1648,7 @@ async function runLeadPath(
             lead: bound,
             worker: workerLLM,
             search: searchPassagesLive,
+            graphFacts: createGraphFactsLookup(),
             ...(hasGraph ? { graph } : {}),
             ...(previousPath ? { loadPrevious: () => fetchAggregatedFile(previousPath) } : {}),
         },
@@ -1685,7 +1689,9 @@ async function runLeadPath(
 
     console.log(
         `📊 WORKFLOW SUMMARY (lead agent)\nSteps: ${result.usage.steps}, searches: ${result.usage.searches}, ` +
-        `worker rounds: ${result.usage.workerRounds} (${result.usage.workers} villages), graph: ${result.usage.graph}\n` +
+        `worker rounds: ${result.usage.workerRounds} (${result.usage.workers} villages), ` +
+        `graph: ${result.usage.graphFacts} relationships from ${result.usage.graphLookups} lookups, ` +
+        `${result.usage.graph} full analyses (${result.usage.graphWithFindings} with findings)\n` +
         `Time: ${((Date.now() - started) / 1000).toFixed(1)}s`
     );
 

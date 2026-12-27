@@ -12,7 +12,7 @@ const locations: CommunityLocation[] = Array.from({ length: 14 }, (_, i) => ({
     province: "เชียงใหม่",
 }));
 
-const limits: LeadLimits = { steps: 6, searches: 6, workerRounds: 2, concurrency: 3, graph: 2, passagesPerVillage: 4 };
+const limits: LeadLimits = { steps: 6, searches: 6, workerRounds: 2, concurrency: 3, graph: 2, graphFacts: 20, passagesPerVillage: 4 };
 
 type Call = { id?: string; name: string; args: Record<string, unknown> };
 
@@ -90,7 +90,7 @@ describe("lead agent", () => {
         const { d } = deps(s.model);
         const r = await runLeadAgent({ question: "how many villages are in the kg?", locations, deps: d, limits });
         expect(r.answer).toBe("There are 14 villages in the knowledge base.");
-        expect(r.usage).toEqual({ steps: 0, searches: 0, workerRounds: 0, workers: 0, graph: 0 });
+        expect(r.usage).toEqual({ steps: 0, searches: 0, workerRounds: 0, workers: 0, graph: 0, graphWithFindings: 0, graphLookups: 0, graphFacts: 0 });
         const system = String(s.seen[0][0].content);
         expect(system).toContain("| V14 | บ้านทดสอบ14 | 14 | ห้วยแก้ว | แม่ออน | เชียงใหม่ |");
         expect(system).toContain("14 communities");
@@ -169,6 +169,65 @@ describe("lead agent", () => {
         expect(prompts[0]).toContain("GRAPH FACT ONE");
         expect(r.graphFilepath).toBe("/tmp/x.md");
         expect(r.usage.graph).toBe(1);
+    });
+});
+
+describe("knowledge graph in every gathered answer", () => {
+    const lookup = async (passages: { community_id: string }[]) =>
+        new Map([...new Set(passages.map((p) => p.community_id))].map((cid) => [cid, [`drought → CAUSES → debt in ${cid}`]]));
+
+    it("adds relationships to a plain search without the model asking for the graph", async () => {
+        const s = scripted([{ tool_calls: [{ name: "search_passages", args: { query: "debt", villages: ["V3"] } }] }, { content: "Answer." }]);
+        const { d } = deps(s.model, { graphFacts: lookup });
+        const r = await runLeadAgent({ question: "debt in หมู่ 3?", locations, deps: d, limits });
+        const toolMsg = s.seen[1].find((m: any) => m._getType?.() === "tool");
+        expect(String(toolMsg.content)).toContain("drought → CAUSES → debt in หมู่-3_village3");
+        expect(r.usage).toMatchObject({ graph: 0, graphLookups: 1, graphFacts: 1 });
+        expect(r.findings).toContain("## relationships\n\n- drought → CAUSES → debt in หมู่-3_village3");
+    });
+
+    it("gives each village worker its own village's relationships", async () => {
+        const prompts: string[] = [];
+        const s = scripted([{ tool_calls: [{ name: "spawn_village_workers", args: { task: "debt", villages: ["V1", "V3"] } }] }, { content: "Opening." }]);
+        const { d } = deps(s.model, {
+            graphFacts: lookup,
+            worker: { async invoke(m: any[]) { prompts.push(String(m[1].content)); return { content: "Report." }; } },
+        });
+        const r = await runLeadAgent({ question: "debt?", locations, deps: d, limits });
+        expect(prompts).toHaveLength(2);
+        expect(prompts.find((p) => p.includes("บ้านทดสอบ1"))).toContain("debt in หมู่-1_village1");
+        expect(prompts.find((p) => p.includes("บ้านทดสอบ1"))).not.toContain("debt in หมู่-3_village3");
+        expect(r.usage).toMatchObject({ graphLookups: 2, graphFacts: 2 });
+    });
+
+    it("answers from passages when the lookup fails, and skips it when turned off", async () => {
+        const script = [{ tool_calls: [{ name: "search_passages", args: { query: "debt" } }] }, { content: "Answer." }];
+        let called = 0;
+        const failing = async () => { called++; throw new Error("no graph"); };
+        const a = await runLeadAgent({ question: "debt?", locations, deps: deps(scripted(script).model, { graphFacts: failing }).d, limits });
+        expect(a.answer).toBe("Answer.");
+        expect(a.usage.graphFacts).toBe(0);
+        await runLeadAgent({ question: "debt?", locations, deps: deps(scripted(script).model, { graphFacts: failing }).d, limits: { ...limits, graphFacts: 0 } });
+        expect(called).toBe(1);
+    });
+
+    it("runs graph_analysis before workers called in the same round, and replies in call order", async () => {
+        const prompts: string[] = [];
+        const s = scripted([
+            { tool_calls: [
+                { id: "w", name: "spawn_village_workers", args: { task: "debt causes", villages: ["V1"] } },
+                { id: "g", name: "graph_analysis", args: { question: "causes of debt" } },
+            ] },
+            { content: "Opening." },
+        ]);
+        const { d } = deps(s.model, {
+            graph: async () => ({ content: `<!-- COMMUNITY_START: หมู่-1_village1 -->\nGRAPH FACT ONE\n<!-- COMMUNITY_END: หมู่-1_village1 -->`, filepath: null }),
+            worker: { async invoke(m: any[]) { prompts.push(String(m[1].content)); return { content: "Report." }; } },
+        });
+        const r = await runLeadAgent({ question: "why debt in หมู่ 1?", locations, deps: d, limits });
+        expect(prompts[0]).toContain("GRAPH FACT ONE");
+        expect(s.seen[1].filter((m: any) => m._getType?.() === "tool").map((m: any) => m.tool_call_id)).toEqual(["w", "g"]);
+        expect(r.usage).toMatchObject({ graph: 1, graphWithFindings: 1 });
     });
 });
 
